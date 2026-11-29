@@ -7,19 +7,112 @@ on:
 jobs:
   build-ios:
     runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      PUB_HOSTED_URL: https://pub.flutter-io.cn
+      FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Setup Flutter
-      uses: subosito/flutter-action@v2
+    - name: Restore Flutter SDK cache
+      id: sdk-cache
+      uses: actions/cache/restore@v4
       with:
-        channel: 'stable'
-        flutter-version: '3.47.2'
-      env:
-        PUB_HOSTED_URL: https://pub.flutter-io.cn
-        FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+        path: ~/flutter-sdk
+        key: flutter-3.47.2-macos-${{ runner.arch }}-v2
+
+    - name: Install Flutter 3.47.2 (24 路分块下载，绕开单连接限速)
+      id: install-flutter
+      if: steps.sdk-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        VER=3.47.2
+        ARCH_SUFFIX=""
+        if [ "$(uname -m)" = "arm64" ]; then ARCH_SUFFIX="_arm64"; fi
+        REL="stable/macos/flutter_macos${ARCH_SUFFIX}_${VER}-stable.zip"
+        SIZE=2259806751
+        CHUNKS=24
+        DEST="$HOME/flutter-sdk"
+        G="https://storage.googleapis.com/flutter_infra_release/releases"
+        M="https://storage.flutter-io.cn/flutter_infra_release/releases"
+
+        mkdir -p "$DEST/parts"
+        cd "$DEST"
+        rm -rf flutter flutter.zip
+        rm -f parts/*
+
+        probe() {
+          curl -s -o /dev/null --http1.1 --max-time 25 -r 0-4194303 \
+               -w '%{speed_download}' "$1/$REL" 2>/dev/null || echo 0
+        }
+        S_G=$(probe "$G"); S_M=$(probe "$M")
+        echo "官方源: ${S_G} B/s   镜像: ${S_M} B/s"
+        BASE="$G"
+        if awk -v a="$S_M" -v b="$S_G" 'BEGIN{exit !(a>b)}'; then BASE="$M"; fi
+        echo "选用源: $BASE"
+
+        STEP=$(( (SIZE + CHUNKS - 1) / CHUNKS ))
+
+        grab() {
+          i=$1; s=$(( i * STEP )); e=$(( s + STEP - 1 ))
+          [ $e -ge $SIZE ] && e=$(( SIZE - 1 ))
+          want=$(( e - s + 1 ))
+          curl -sSL --http1.1 --connect-timeout 20 --retry 4 --retry-all-errors --retry-delay 3 \
+               -r "$s-$e" -o "$DEST/parts/p$i" "$BASE/$REL" >/dev/null 2>&1 || return 1
+          sz=$(wc -c < "$DEST/parts/p$i" 2>/dev/null || echo 0)
+          [ "$sz" -eq "$want" ]
+        }
+
+        echo "开始 $CHUNKS 路并行下载（单块约 $(( STEP / 1048576 )) MB）..."
+        i=0
+        while [ $i -lt $CHUNKS ]; do grab $i & i=$(( i + 1 )); done
+        wait
+        echo "并行阶段结束，逐块校验..."
+        i=0
+        while [ $i -lt $CHUNKS ]; do
+          s=$(( i * STEP )); e=$(( s + STEP - 1 ))
+          [ $e -ge $SIZE ] && e=$(( SIZE - 1 ))
+          want=$(( e - s + 1 ))
+          sz=$(wc -c < "$DEST/parts/p$i" 2>/dev/null || echo 0)
+          if [ "$sz" -ne "$want" ]; then
+            echo "分块 $i 不完整 ($sz/$want)，串行补下..."
+            grab $i || grab $i || true
+            sz=$(wc -c < "$DEST/parts/p$i" 2>/dev/null || echo 0)
+            if [ "$sz" -ne "$want" ]; then echo "❌ 分块 $i 仍失败"; exit 1; fi
+          fi
+          i=$(( i + 1 ))
+        done
+
+        echo "拼接分块..."
+        : > flutter.zip
+        i=0
+        while [ $i -lt $CHUNKS ]; do cat "$DEST/parts/p$i" >> flutter.zip; i=$(( i + 1 )); done
+        rm -rf "$DEST/parts"
+        TOTAL=$(wc -c < flutter.zip)
+        echo "下载完成: $TOTAL 字节 (预期 $SIZE)"
+        [ "$TOTAL" -eq "$SIZE" ] || { echo "❌ 总大小不符，请重跑"; exit 1; }
+
+        echo "解压..."
+        unzip -q flutter.zip -d "$DEST"
+        rm -f flutter.zip
+        if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/flutter-sdk/flutter/bin" >> "$GITHUB_PATH"; fi
+        if [ -n "${GITHUB_ENV:-}" ]; then echo "FLUTTER_ROOT=$HOME/flutter-sdk/flutter" >> "$GITHUB_ENV"; fi
+        ls -d "$DEST/flutter" >/dev/null && echo "✅ Flutter SDK 就绪"
+
+    - name: Save Flutter SDK cache
+      if: always() && steps.sdk-cache.outputs.cache-hit != 'true' && steps.install-flutter.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/flutter-sdk
+        key: flutter-3.47.2-macos-${{ runner.arch }}-v2
+
+    - name: Add Flutter to PATH (cache hit)
+      if: steps.sdk-cache.outputs.cache-hit == 'true'
+      run: |
+        echo "$HOME/flutter-sdk/flutter/bin" >> "$GITHUB_PATH"
+        echo "✅ Flutter SDK 命中缓存，跳过下载"
 
     - name: Verify Flutter installation
       run: |
@@ -139,3 +232,4 @@ jobs:
         name: TrollStore-iOS-IPA
         path: TrollStore-iOS-IPA.ipa
         retention-days: 7
+#（注：内容由AI生成）
