@@ -233,4 +233,86 @@ void main() {
       isFalse,
     );
   });
+
+  group('摄像头工作模式偏好', () {
+    test('存取值与能力模式一一对应', () {
+      expect(CameraCapabilityPreference.full.storageValue, 'full');
+      expect(
+        CameraCapabilityPreference.encoderAnalysis.storageValue,
+        'encoder_analysis',
+      );
+      expect(
+        CameraCapabilityPreference.alternating.storageValue,
+        'alternating',
+      );
+
+      expect(
+        CameraCapabilityPreference.full.lockedMode,
+        CameraCapabilityMode.full,
+      );
+      expect(
+        CameraCapabilityPreference.encoderAnalysis.lockedMode,
+        CameraCapabilityMode.encoderAnalysis,
+      );
+      expect(
+        CameraCapabilityPreference.alternating.lockedMode,
+        CameraCapabilityMode.alternating,
+      );
+    });
+
+    test('手动模式的文案与能力模式一致，且不以句号结尾', () {
+      for (final CameraCapabilityPreference preference
+          in CameraCapabilityPreference.values) {
+        expect(preference.label, isNotEmpty);
+        expect(preference.description, isNotEmpty);
+        expect(preference.description.endsWith('。'), isFalse);
+      }
+      expect(
+        CameraCapabilityPreference.alternating.label,
+        CameraCapabilityMode.alternating.label,
+      );
+      expect(
+        CameraCapabilityPreference.encoderAnalysis.description,
+        CameraCapabilityMode.encoderAnalysis.description,
+      );
+      // 文案面向小白：直接写“同时能做什么”
+      expect(CameraCapabilityPreference.full.label, '扫码预览');
+      expect(CameraCapabilityPreference.encoderAnalysis.label, '不预览');
+      expect(CameraCapabilityPreference.alternating.label, '不扫码');
+      expect(
+        CameraCapabilityPreference.encoderAnalysis.description,
+        '录像时不更新预览画面，正常扫码',
+      );
+      // 默认就是「扫码预览」，不再提供会记住历史降级的「自动」选项
+      expect(CameraCapabilityPreference.values.first, CameraCapabilityPreference.full);
+      // 录制是必然发生的，标签里不再重复写“录像”，只说清预览和扫码能不能用
+      for (final CameraCapabilityPreference preference
+          in CameraCapabilityPreference.values) {
+        expect(
+          preference.label,
+          isNot(contains('录像')),
+          reason: preference.label,
+        );
+      }
+    });
+
+    test('能力文案不出现三路、两路这类黑话', () {
+      final List<String> texts = <String>[
+        for (final CameraCapabilityMode mode
+            in CameraCapabilityMode.values) ...<String>[
+          mode.label,
+          mode.description,
+        ],
+        for (final CameraCapabilityPreference preference
+            in CameraCapabilityPreference.values) ...<String>[
+          preference.label,
+          preference.description,
+        ],
+      ];
+      for (final String text in texts) {
+        expect(text, isNot(contains('三路')), reason: text);
+        expect(text, isNot(contains('两路')), reason: text);
+      }
+    });
+  });
 }

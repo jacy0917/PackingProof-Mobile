@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/recording_session.dart';
+import '../models/backup_storage_policy.dart';
 import '../models/recording_operation_mode.dart';
 import '../models/recording_orientation.dart';
 
@@ -158,7 +159,7 @@ class RecordingDatabase {
   bool _closing = false;
   bool _watermarkRecoveryCompleted = false;
 
-  static const int _schemaVersion = 6;
+  static const int _schemaVersion = 7;
   static final String _watermarkProcessOwnerId =
       '${DateTime.now().microsecondsSinceEpoch}-${Object().hashCode}';
   static const String _sharedFileMigrationKey =
@@ -172,7 +173,6 @@ class RecordingDatabase {
   static const String _recordingFileOwnersTable = 'recording_file_owners';
   static const int _sharedFileMigrationBatchSize = 1;
   static const int _sharedFileCopyChunkSize = 1024 * 1024;
-  static const int _minimumRecordingFreeBytes = 2 * 1024 * 1024 * 1024;
   static const String _backupCursorIndex = 'idx_recording_backup_cursor';
   static const String _pendingWatermarkIndex =
       'idx_recording_pending_watermark';
@@ -397,6 +397,13 @@ class RecordingDatabase {
           'CREATE INDEX idx_recording_active_mode_time ON recording_sessions(is_deleted, operation_mode, started_at DESC, id DESC)',
         );
       }
+      if (oldVersion < 7) {
+        // 今日统计不再随备份清理减少，需要按新口径重算并替换部分索引。
+        await _rebuildRecordingStatistics(
+          db,
+          todayStart: _todayStartMilliseconds(DateTime.now()),
+        );
+      }
     },
   );
 
@@ -521,10 +528,13 @@ class RecordingDatabase {
         today_start_ms INTEGER NOT NULL
       )
     ''');
+    // 今日统计只排除用户主动删除的录像，不排除文件已被备份清理的记录，所以部分
+    // 索引的谓词从 v7 起收窄为 is_deleted = 0；旧库同名索引必须先删除再重建。
+    await db.execute('DROP INDEX IF EXISTS $_recordingStatisticsTodayIndex');
     await db.execute(
       'CREATE INDEX IF NOT EXISTS $_recordingStatisticsTodayIndex '
       'ON recording_sessions(started_at) '
-      'WHERE is_deleted = 0 AND missing_at IS NULL',
+      'WHERE is_deleted = 0',
     );
     await db.delete(_recordingStatisticsTable);
     await db.rawInsert(
@@ -534,12 +544,15 @@ class RecordingDatabase {
       )
       SELECT
         1,
-        COUNT(*),
+        COALESCE(SUM(CASE WHEN missing_at IS NULL THEN 1 ELSE 0 END), 0),
         COALESCE(SUM(CASE WHEN started_at >= ? THEN 1 ELSE 0 END), 0),
-        COALESCE(SUM(file_size_bytes), 0),
+        COALESCE(
+          SUM(CASE WHEN missing_at IS NULL THEN file_size_bytes ELSE 0 END),
+          0
+        ),
         ?
       FROM recording_sessions
-      WHERE is_deleted = 0 AND missing_at IS NULL
+      WHERE is_deleted = 0
     ''',
       <Object?>[todayStart, todayStart],
     );
@@ -552,7 +565,7 @@ class RecordingDatabase {
             CASE WHEN NEW.is_deleted = 0 AND NEW.missing_at IS NULL
               THEN 1 ELSE 0 END,
           today_count = today_count +
-            CASE WHEN NEW.is_deleted = 0 AND NEW.missing_at IS NULL
+            CASE WHEN NEW.is_deleted = 0
               AND NEW.started_at >= today_start_ms THEN 1 ELSE 0 END,
           total_bytes = total_bytes +
             CASE WHEN NEW.is_deleted = 0 AND NEW.missing_at IS NULL
@@ -569,7 +582,7 @@ class RecordingDatabase {
             CASE WHEN OLD.is_deleted = 0 AND OLD.missing_at IS NULL
               THEN 1 ELSE 0 END,
           today_count = today_count -
-            CASE WHEN OLD.is_deleted = 0 AND OLD.missing_at IS NULL
+            CASE WHEN OLD.is_deleted = 0
               AND OLD.started_at >= today_start_ms THEN 1 ELSE 0 END,
           total_bytes = total_bytes -
             CASE WHEN OLD.is_deleted = 0 AND OLD.missing_at IS NULL
@@ -589,9 +602,9 @@ class RecordingDatabase {
             + CASE WHEN NEW.is_deleted = 0 AND NEW.missing_at IS NULL
                 THEN 1 ELSE 0 END,
           today_count = today_count
-            - CASE WHEN OLD.is_deleted = 0 AND OLD.missing_at IS NULL
+            - CASE WHEN OLD.is_deleted = 0
                 AND OLD.started_at >= today_start_ms THEN 1 ELSE 0 END
-            + CASE WHEN NEW.is_deleted = 0 AND NEW.missing_at IS NULL
+            + CASE WHEN NEW.is_deleted = 0
                 AND NEW.started_at >= today_start_ms THEN 1 ELSE 0 END,
           total_bytes = total_bytes
             - CASE WHEN OLD.is_deleted = 0 AND OLD.missing_at IS NULL
@@ -959,6 +972,9 @@ class RecordingDatabase {
     final Database db = await _db;
     final List<String> conditions = <String>[
       'is_deleted = 0',
+      // 本地已删除的录像没有可上传的原片，留在增量窗口里只会让游标永远
+      // 停在取不到文件的这一页，后面的录像既注册不了也排不上队。
+      'missing_at IS NULL',
       "watermark_status IN ('completed', 'failed')",
     ];
     final List<Object?> args = <Object?>[];
@@ -998,7 +1014,8 @@ class RecordingDatabase {
     final List<Map<String, Object?>> rows = await db.rawQuery(
       'SELECT updated_at, id '
       'FROM recording_sessions INDEXED BY $_backupCursorIndex '
-      "WHERE is_deleted = 0 AND watermark_status IN ('completed', 'failed') "
+      "WHERE is_deleted = 0 AND missing_at IS NULL "
+      "AND watermark_status IN ('completed', 'failed') "
       'ORDER BY updated_at DESC, id DESC LIMIT 1',
     );
     if (rows.isEmpty) return null;
@@ -1021,7 +1038,8 @@ class RecordingDatabase {
     final List<Map<String, Object?>> rows = await db.rawQuery(
       'EXPLAIN QUERY PLAN SELECT updated_at, id FROM recording_sessions '
       'INDEXED BY $_backupCursorIndex '
-      "WHERE is_deleted = 0 AND watermark_status IN ('completed', 'failed')"
+      "WHERE is_deleted = 0 AND missing_at IS NULL "
+      "AND watermark_status IN ('completed', 'failed')"
       '$cursorClause ORDER BY updated_at ASC, id ASC LIMIT 100',
       hasCursor
           ? <Object?>[afterUpdatedAt, afterUpdatedAt, afterId]
@@ -1066,8 +1084,7 @@ class RecordingDatabase {
             today_count = (
               SELECT COUNT(*) FROM recording_sessions
               INDEXED BY $_recordingStatisticsTodayIndex
-              WHERE is_deleted = 0 AND missing_at IS NULL
-                AND started_at >= ?
+              WHERE is_deleted = 0 AND started_at >= ?
             ),
             today_start_ms = ?
           WHERE id = 1
@@ -1108,7 +1125,7 @@ class RecordingDatabase {
     final List<Map<String, Object?>> rows = await db.rawQuery(
       'EXPLAIN QUERY PLAN SELECT COUNT(*) FROM recording_sessions '
       'INDEXED BY $_recordingStatisticsTodayIndex '
-      'WHERE is_deleted = 0 AND missing_at IS NULL AND started_at >= ?',
+      'WHERE is_deleted = 0 AND started_at >= ?',
       <Object?>[todayStart],
     );
     return rows
@@ -2001,18 +2018,14 @@ class RecordingDatabase {
   }
 
   /// 播放、备份或删除前可优先物化一条旧共享记录，不扫描其他录像。
+  ///
+  /// 「工作期间暂停迁移」只约束需要复制旧共享文件的记录；已经独占自己物理
+  /// 文件的普通记录必须照常放行，否则工作期间的备份扫描会整体失败。
   Future<bool> materializeSharedFileForSession(String sessionId) async {
-    if (_closing ||
-        _sharedFileMigrationPause.isCompleted ||
-        sharedFileMigrationAllowed?.call() == false) {
-      return false;
-    }
+    if (_closing) return false;
     final Database db = await _db;
     return _sharedFileMigrationMutex.run(() async {
-      if (_closing ||
-          _sharedFileMigrationPause.isCompleted ||
-          sharedFileMigrationAllowed?.call() == false ||
-          !identical(_database, db)) {
+      if (_closing || !identical(_database, db)) {
         return false;
       }
       final List<Map<String, Object?>> rows = await db.query(
@@ -2137,6 +2150,11 @@ class RecordingDatabase {
       );
     });
     if (!ownership.current || ownership.retained) return true;
+    if (_closing ||
+        _sharedFileMigrationPause.isCompleted ||
+        sharedFileMigrationAllowed?.call() == false) {
+      return false;
+    }
 
     final String? distinctPath = await _copyToDistinctPath(
       db: db,
@@ -2377,7 +2395,7 @@ class RecordingDatabase {
       if (available == null) return false;
       final int availableBytes = available;
       if (availableBytes < 0) return false;
-      return availableBytes >= sourceSize + _minimumRecordingFreeBytes;
+      return availableBytes >= sourceSize + BackupStoragePolicy.minimumBytes;
     } on Object {
       // broad-catch: 无法确认剩余空间时安全拒绝复制，不触碰源录像
       return false;

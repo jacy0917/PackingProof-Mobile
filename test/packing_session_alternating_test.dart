@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:packing_proof_mobile/controllers/packing_session_controller.dart';
+import 'package:packing_proof_mobile/models/app_settings.dart';
+import 'package:packing_proof_mobile/models/lan_backup.dart';
 import 'package:packing_proof_mobile/models/order_info.dart';
+import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
 import 'package:packing_proof_mobile/models/recording_session.dart';
 import 'package:packing_proof_mobile/models/recording_video_codec.dart';
 import 'package:packing_proof_mobile/models/speech_prompt.dart';
+import 'package:packing_proof_mobile/models/work_mode.dart';
 import 'package:packing_proof_mobile/platform/contracts/camera_platform.dart';
 import 'package:packing_proof_mobile/platform/contracts/backup_platform.dart';
 import 'package:packing_proof_mobile/platform/generated/platform_api.g.dart';
@@ -31,9 +34,15 @@ class _FakeCameraPlatform implements CameraPlatform {
   bool fullSupported = false;
   int startWorkCalls = 0;
   int splitCalls = 0;
+  bool workScanEnabled = false;
+  int storageLowSplitsRemaining = 0;
   int stopWorkCalls = 0;
   Completer<NativeRecordingStop>? pendingStop;
   String lastMode = 'unverified';
+  String lastInitializeMode = 'unverified';
+  bool? lastInitializeWatermarkEnabled;
+  NativeWatermarkDisposition stopWatermarkDisposition =
+      NativeWatermarkDisposition.completed;
   String? lastPath;
   int diagnosticsCalls = 0;
   Completer<void>? diagnosticsBlocker;
@@ -56,7 +65,10 @@ class _FakeCameraPlatform implements CameraPlatform {
     String videoCodec = 'hevc',
     String recordingSpec = 'hd1080p30',
     String capabilityMode = 'unverified',
+    bool watermarkEnabled = true,
   }) async {
+    lastInitializeMode = capabilityMode;
+    lastInitializeWatermarkEnabled = watermarkEnabled;
     return const ContinuousCameraInitialization(
       textureId: 1,
       previewWidth: 1920,
@@ -93,6 +105,13 @@ class _FakeCameraPlatform implements CameraPlatform {
     required String trackingNumber,
   }) async {
     splitCalls++;
+    if (storageLowSplitsRemaining > 0) {
+      storageLowSplitsRemaining--;
+      throw PlatformException(
+        code: 'storage_low',
+        message: '存储空间不足 2GB，无法创建下一段录像',
+      );
+    }
     final String completedPath = lastPath ?? '';
     await File(nextPath).create(recursive: true);
     lastPath = nextPath;
@@ -115,7 +134,7 @@ class _FakeCameraPlatform implements CameraPlatform {
       path: lastPath ?? '',
       startedAt: DateTime.now(),
       endedAt: DateTime.now(),
-      watermarkDisposition: NativeWatermarkDisposition.completed,
+      watermarkDisposition: stopWatermarkDisposition,
     );
   }
 
@@ -197,7 +216,10 @@ class _FakeCameraPlatform implements CameraPlatform {
   @override
   Future<void> setPairingScanEnabled(bool enabled) async {}
   @override
-  Future<void> setWorkScanEnabled(bool enabled) async {}
+  Future<void> setWorkScanEnabled(bool enabled) async {
+    workScanEnabled = enabled;
+  }
+
   @override
   Future<void> setPreviewActive(bool active) async {}
   @override
@@ -269,6 +291,7 @@ class _TrackingDiagnosticsLogService extends DiagnosticsLogService {
 class _FakeBackupPlatform implements BackupNativePlatform {
   int storageCheckCalls = 0;
   Completer<Map<Object?, Object?>?>? pendingStorageCheck;
+  final List<Map<Object?, Object?>> reclaimResults = <Map<Object?, Object?>>[];
 
   @override
   Future<int?> availableRecordingStorageBytes() async => 1 << 50;
@@ -349,7 +372,7 @@ class _FakeBackupPlatform implements BackupNativePlatform {
   Future<void> enqueueJobs(List<Map<Object?, Object?>> requests) async {}
 
   @override
-  Future<void> requeueJob(String jobId) async {}
+  Future<void> requeueJob(String jobId, {bool manual = false}) async {}
 
   @override
   Future<void> cancelJob(String jobId) async {}
@@ -360,6 +383,7 @@ class _FakeBackupPlatform implements BackupNativePlatform {
   @override
   Future<Map<Object?, Object?>?> reclaimStorageIfNeeded() async {
     storageCheckCalls++;
+    if (reclaimResults.isNotEmpty) return reclaimResults.removeAt(0);
     final Completer<Map<Object?, Object?>?>? pending = pendingStorageCheck;
     if (pending != null) return pending.future;
     return <Object?, Object?>{
@@ -455,13 +479,18 @@ class _FakeOrderReceiverSink implements OrderInfoReceiverSink {
 }
 
 class _FakeWatermarkSink implements VideoWatermarkSink {
+  int applyCalls = 0;
+
   @override
   Future<String> apply({
     required String inputPath,
     required DateTime startedAt,
     required String trackingNumber,
     RecordingVideoCodec videoCodec = RecordingVideoCodec.hevc,
-  }) async => inputPath;
+  }) async {
+    applyCalls++;
+    return inputPath;
+  }
 }
 
 class _FakeWakelock extends WakelockPlusPlatformInterface {
@@ -479,6 +508,7 @@ void main() {
   late _FakeOrderReceiverSink orderReceiver;
   late _FakeSpeechSink speech;
   late _TrackingDiagnosticsLogService runtimeLog;
+  late _FakeWatermarkSink watermarkSink;
   late PackingSessionController controller;
 
   setUp(() async {
@@ -491,13 +521,14 @@ void main() {
     orderReceiver = _FakeOrderReceiverSink();
     speech = _FakeSpeechSink();
     runtimeLog = _TrackingDiagnosticsLogService(root: root);
+    watermarkSink = _FakeWatermarkSink();
     controller = PackingSessionController(
       repository: repository,
       speechService: speech,
       maxVolumeService: _FakeMaxVolumeSink(),
       lanBackupService: LanBackupService(platform: backupPlatform),
       orderInfoReceiver: orderReceiver,
-      videoWatermarkService: _FakeWatermarkSink(),
+      videoWatermarkService: watermarkSink,
       runtimeLog: runtimeLog,
       capabilities: const PlatformCapabilities(<PlatformCapability>{
         PlatformCapability.continuousCameraRecording,
@@ -522,7 +553,7 @@ void main() {
 
   test('首次探测锁定轮换模式并下发原生模式与一次性说明', () async {
     await controller.initialize();
-    expect(controller.capabilityMode, CameraCapabilityMode.unverified);
+    expect(controller.capabilityMode, CameraCapabilityMode.full);
 
     await controller.retryCapabilityProbe();
 
@@ -530,7 +561,7 @@ void main() {
     expect(controller.phase, PackingSessionPhase.ready);
     expect(camera.lastMode, 'alternating');
     expect(controller.takeCapabilityNoticeForDisplay(), isNotNull);
-    expect(controller.capabilityStatusText, contains('扫码录像轮换'));
+    expect(controller.capabilityStatusText, contains('不扫码'));
     expect(controller.capabilityProbedAtMs, greaterThan(0));
 
     // 未工作时完成本单是安全的空操作。
@@ -539,7 +570,428 @@ void main() {
     expect(controller.isWorking, isFalse);
   });
 
-  test('缓存命中时不再重复探测', () async {
+  test('手动选择工作模式即时下发并写进设置', () async {
+    await controller.initialize();
+
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.alternating,
+    );
+
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.alternating);
+    expect(camera.lastMode, 'alternating');
+
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.full,
+    );
+
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+    expect(camera.lastMode, 'full');
+  });
+
+  test('发货和退货分别保存工作模式，切换操作模式时同步原生相机', () async {
+    await controller.initialize();
+
+    await controller.setCameraCapabilityPreferenceFor(
+      RecordingOperationMode.returnGoods,
+      CameraCapabilityPreference.alternating,
+    );
+    expect(
+      controller.cameraCapabilityPreferenceFor(RecordingOperationMode.shipping),
+      CameraCapabilityPreference.full,
+    );
+    expect(
+      controller.cameraCapabilityPreferenceFor(
+        RecordingOperationMode.returnGoods,
+      ),
+      CameraCapabilityPreference.alternating,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.full);
+    expect(camera.lastMode, 'full');
+
+    await controller.setOperationMode(RecordingOperationMode.returnGoods);
+    expect(controller.operationMode, RecordingOperationMode.returnGoods);
+    expect(controller.capabilityMode, CameraCapabilityMode.alternating);
+    expect(camera.lastMode, 'alternating');
+
+    await controller.setCameraCapabilityPreferenceFor(
+      RecordingOperationMode.shipping,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.alternating);
+    expect(camera.lastMode, 'alternating');
+
+    await controller.setOperationMode(RecordingOperationMode.shipping);
+    expect(controller.operationMode, RecordingOperationMode.shipping);
+    expect(controller.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastMode, 'encoder_analysis');
+
+    final AppSettings settings = await repository.loadSettings();
+    expect(
+      settings.shippingCameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      settings.returnCameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+  });
+
+  test('指令码切换发货退货时应用各自工作模式', () async {
+    await controller.initialize();
+    await controller.setCameraCapabilityPreferenceFor(
+      RecordingOperationMode.returnGoods,
+      CameraCapabilityPreference.alternating,
+    );
+    await controller.setCameraCapabilityPreferenceFor(
+      RecordingOperationMode.shipping,
+      CameraCapabilityPreference.full,
+    );
+    await controller.startWork();
+
+    expect(controller.isWorking, isTrue);
+    expect(controller.isRecording, isFalse);
+    await controller.submitExternalTrackingNumber('BACK', validate: false);
+
+    expect(controller.operationMode, RecordingOperationMode.returnGoods);
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.alternating);
+    expect(camera.lastMode, 'alternating');
+
+    await controller.submitExternalTrackingNumber('SHIP', validate: false);
+
+    expect(controller.operationMode, RecordingOperationMode.shipping);
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.full);
+    expect(camera.lastMode, 'full');
+  });
+
+  test('录像期间忽略工作模式切换，避免中断当前录制', () async {
+    await controller.initialize();
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    await controller.startWork();
+
+    expect(controller.isWorking, isTrue);
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.alternating,
+    );
+
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastMode, 'encoder_analysis');
+  });
+
+  testWidgets('开始录制入口立即开录，无面单时按日期时间命名', (
+    WidgetTester tester,
+  ) async {
+    try {
+      await tester.runAsync(controller.initialize);
+
+      final Future<void> starting = controller.startRecording();
+      await _waitUntil(
+        tester,
+        () => controller.isRecording,
+        reason: '点击开始录像后应立即进入录制',
+      );
+      await starting;
+
+      expect(controller.isWorking, isTrue);
+      expect(controller.currentCode, isEmpty);
+      expect(camera.startWorkCalls, 1);
+
+      bool stopped = false;
+      final Future<RecordingSession?> stopping = controller.stopWork().whenComplete(
+        () => stopped = true,
+      );
+      await _waitUntil(tester, () => stopped, reason: '录像应能正常停止');
+      final RecordingSession? saved = await stopping;
+      expect(saved, isNotNull);
+      expect(
+        saved!.filePath,
+      matches(RegExp(r'\d{8}_\d{6}_Ship\.mp4$')),
+      );
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+    }
+  });
+
+  testWidgets('START 指令与开始录制按钮使用同一立即开录语义', (
+    WidgetTester tester,
+  ) async {
+    try {
+      await tester.runAsync(controller.initialize);
+
+      controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+        const NativeBarcodeCandidate(value: 'START', area: 100),
+      ]);
+      await _waitUntil(
+        tester,
+        () => controller.isRecording,
+        reason: 'START 指令应立即开始录像',
+      );
+
+      expect(controller.isWorking, isTrue);
+      expect(camera.startWorkCalls, 1);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+    }
+  });
+
+  test('并发开始工作只允许一次启动且共用存储检查', () async {
+    final Completer<Map<Object?, Object?>?> storageCheck =
+        Completer<Map<Object?, Object?>?>();
+    backupPlatform.pendingStorageCheck = storageCheck;
+    try {
+      await controller.initialize();
+
+      final Future<void> first = controller.startWork();
+      while (backupPlatform.storageCheckCalls == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(backupPlatform.storageCheckCalls, 1);
+      expect(controller.isBusy, isTrue);
+      expect(controller.phase, PackingSessionPhase.starting);
+
+      final Future<void> duplicate = controller.startWork();
+      await duplicate;
+      expect(backupPlatform.storageCheckCalls, 1);
+      expect(
+        runtimeLog.events.where((event) => event.kind == 'start_work'),
+        hasLength(1),
+      );
+
+      storageCheck.complete(<Object?, Object?>{
+        'availableBytes': 4 * 1024 * 1024 * 1024,
+        'availableBytesBefore': 4 * 1024 * 1024 * 1024,
+        'freedBytes': 0,
+        'deletedCount': 0,
+        'warning': false,
+        'insufficient': false,
+      });
+      await first;
+
+      expect(controller.isWorking, isTrue);
+      expect(controller.phase, PackingSessionPhase.waitingForBarcode);
+      expect(camera.startWorkCalls, 0);
+      expect(
+        runtimeLog.events.where((event) => event.kind == 'start_work_done'),
+        hasLength(1),
+      );
+    } finally {
+      if (!storageCheck.isCompleted) {
+        storageCheck.complete(null);
+      }
+      if (controller.isWorking) await controller.stopWork();
+    }
+  });
+
+  test('并发存储检查等待同一结果而不是伪造空间充足', () async {
+    final Completer<Map<Object?, Object?>?> storageCheck =
+        Completer<Map<Object?, Object?>?>();
+    backupPlatform.pendingStorageCheck = storageCheck;
+
+    final Future<StorageSpaceResult> first = controller
+        .checkStorageForTesting();
+    while (backupPlatform.storageCheckCalls == 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    final Future<StorageSpaceResult> second = controller
+        .checkStorageForTesting();
+
+    storageCheck.complete(<Object?, Object?>{
+      'availableBytes': 900 * 1024 * 1024,
+      'availableBytesBefore': 900 * 1024 * 1024,
+      'freedBytes': 0,
+      'deletedCount': 0,
+      'warning': true,
+      'insufficient': true,
+    });
+    final List<StorageSpaceResult> results = await Future.wait(
+      <Future<StorageSpaceResult>>[first, second],
+    );
+
+    expect(results.map((result) => result.insufficient), <bool>[true, true]);
+    expect(results.map((result) => result.availableBytes), <int>[
+      900 * 1024 * 1024,
+      900 * 1024 * 1024,
+    ]);
+    expect(backupPlatform.storageCheckCalls, 1);
+  });
+
+  test('工作模式写进设置：新会话沿用用户选过的模式', () async {
+    await controller.initialize();
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+
+    camera.lastInitializeMode = 'stale';
+    final PackingSessionController second = PackingSessionController(
+      repository: testRepository(root),
+      speechService: _FakeSpeechSink(),
+      maxVolumeService: _FakeMaxVolumeSink(),
+      orderInfoReceiver: _FakeOrderReceiverSink(),
+      videoWatermarkService: _FakeWatermarkSink(),
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.continuousCameraRecording,
+        PlatformCapability.cameraCapabilityNegotiation,
+      }),
+      cameraService: ContinuousCameraService(platform: camera),
+    );
+    addTearDown(() async {
+      await second.shutdown();
+      second.dispose();
+    });
+
+    await second.initialize();
+
+    expect(
+      second.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(second.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastInitializeMode, 'encoder_analysis');
+  });
+
+  test('原生自动降级只更新当前业务模式，下次启动沿用该模式设置', () async {
+    await controller.initialize();
+
+    controller.handleNativeRecordingFallbackForTesting(<String, Object?>{
+      'mode': 'encoder_analysis',
+      'phase': 'stall_during_recording',
+    });
+    await pumpEventQueue();
+    expect(controller.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      (await repository.loadSettings()).cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      controller.cameraCapabilityPreferenceFor(
+        RecordingOperationMode.returnGoods,
+      ),
+      CameraCapabilityPreference.full,
+    );
+
+    camera.lastInitializeMode = 'stale';
+    final PackingSessionController second = PackingSessionController(
+      repository: testRepository(root),
+      speechService: _FakeSpeechSink(),
+      maxVolumeService: _FakeMaxVolumeSink(),
+      orderInfoReceiver: _FakeOrderReceiverSink(),
+      videoWatermarkService: _FakeWatermarkSink(),
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.continuousCameraRecording,
+        PlatformCapability.cameraCapabilityNegotiation,
+      }),
+      cameraService: ContinuousCameraService(platform: camera),
+    );
+    addTearDown(() async {
+      await second.shutdown();
+      second.dispose();
+    });
+
+    await second.initialize();
+
+    expect(
+      second.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(second.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastInitializeMode, 'encoder_analysis');
+  });
+
+  test('真降级后选择落到「不预览」，用户还能手动改回完整模式', () async {
+    await controller.initialize();
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+
+    controller.handleNativeRecordingFallbackForTesting(<String, Object?>{
+      'mode': 'encoder_analysis',
+      'phase': 'stall_during_recording',
+    });
+    await pumpEventQueue();
+
+    // 用户要的是完整模式，原生真的降级：选择落到「不预览」，界面和实际一致
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastMode, 'encoder_analysis');
+    expect(controller.cameraNotice, isNotNull);
+    expect(
+      (await repository.loadSettings()).cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+
+    // 误判也不要紧：下拉里直接改回完整模式，下一次工作重新按完整模式试
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.full,
+    );
+
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.full);
+    expect(camera.lastMode, 'full');
+    expect(
+      (await repository.loadSettings()).cameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+  });
+
+  test('用户自己选「不预览」不弹硬件限制提示，选择保持不变', () async {
+    await controller.initialize();
+
+    await controller.setCameraCapabilityPreference(
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(controller.capabilityMode, CameraCapabilityMode.encoderAnalysis);
+    expect(camera.lastMode, 'encoder_analysis');
+
+    // 手动选中的两路会话同样会让原生回传 recordingFallback，
+    // 这条事件只是本机限制的补充说明，不能把用户的主动选择当成硬件结论。
+    controller.handleNativeRecordingFallbackForTesting(<String, Object?>{
+      'mode': 'encoder_analysis',
+    });
+    await pumpEventQueue();
+
+    expect(
+      controller.cameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(controller.cameraNotice, isNull);
+  });
+
+  test('历史探测结论不再决定工作模式', () async {
     await controller.initialize();
     await controller.retryCapabilityProbe();
     expect(controller.capabilityMode, CameraCapabilityMode.alternating);
@@ -562,8 +1014,12 @@ void main() {
       second.dispose();
     });
     await second.initialize();
-    expect(second.capabilityMode, CameraCapabilityMode.alternating);
-    expect(second.capabilityProbedAtMs, firstProbedAtMs);
+    // 探测结论只留作诊断：开机一律按默认的「扫码预览」开始，
+    // 不再拿历史结论把明明支持的机型锁在降级模式里
+    expect(second.cameraCapabilityPreference, CameraCapabilityPreference.full);
+    expect(second.capabilityMode, CameraCapabilityMode.full);
+    expect(camera.lastInitializeMode, 'full');
+    expect(firstProbedAtMs, greaterThan(0));
   });
 
   test('诊断采样禁止重入且只补跑最新触发', () async {
@@ -604,6 +1060,77 @@ void main() {
     expect(camera.diagnosticsCalls, 1);
   });
 
+  test('开始工作前空间不够会继续回收到够用再开录', () async {
+    backupPlatform.reclaimResults.addAll(<Map<Object?, Object?>>[
+      <Object?, Object?>{
+        'availableBytes': 1 << 30,
+        'availableBytesBefore': 1 << 30,
+        'freedBytes': 8 << 20,
+        'deletedCount': 3,
+        'warning': true,
+        'insufficient': true,
+      },
+      <Object?, Object?>{
+        'availableBytes': 4 << 30,
+        'availableBytesBefore': 1 << 30,
+        'freedBytes': 3 << 30,
+        'deletedCount': 5,
+        'warning': false,
+        'insufficient': false,
+      },
+    ]);
+
+    await controller.initialize();
+    await controller.startWork();
+
+    expect(backupPlatform.storageCheckCalls, 2);
+    expect(controller.isWorking, isTrue);
+    expect(controller.errorMessage, isNull);
+    expect(
+      runtimeLog.events
+          .lastWhere((event) => event.kind == 'start_work_stage_timing')
+          .extra['outcome'],
+      'success',
+    );
+  });
+
+  testWidgets('未开始工作时扫到面单直接开始工作并录像', (WidgetTester tester) async {
+    try {
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+      });
+      expect(controller.isWorking, isFalse);
+      // 待机状态保持面单识别开启。
+      expect(camera.workScanEnabled, isTrue);
+
+      // 同码连续两帧确认后自动开始工作。
+      for (int i = 0; i < 2; i++) {
+        controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+          const NativeBarcodeCandidate(
+            value: 'YT123456789099',
+            area: 200,
+            format: 'code128',
+          ),
+        ]);
+        await tester.pump();
+      }
+      await _waitUntil(
+        tester,
+        () => camera.startWorkCalls == 1,
+        reason: '扫到面单后应自动开始录像',
+      );
+
+      expect(controller.isWorking, isTrue);
+      expect(camera.startWorkCalls, 1);
+      expect(controller.currentCode, 'YT123456789099');
+      expect(controller.phase, PackingSessionPhase.recording);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
+  });
+
   test('开始工作后忽略二维码并从同帧选择 Code128', () async {
     await controller.initialize();
     await controller.startWork();
@@ -616,14 +1143,23 @@ void main() {
       ),
     ]);
     expect(controller.candidateCode, isEmpty);
-    final ({String kind, Map<String, Object?> extra}) rejectedEvent = runtimeLog
+    // 二维码在工作识别中完全静默：不弹提示、不出声，只留诊断日志。
+    expect(
+      runtimeLog.events.where((event) => event.kind == 'barcode_rejected'),
+      isEmpty,
+      reason: '静默码制不得产生任何用户提示',
+    );
+    final ({String kind, Map<String, Object?> extra}) silentEvent = runtimeLog
         .events
-        .singleWhere((event) => event.kind == 'barcode_rejected');
-    expect(rejectedEvent.extra, <String, Object?>{
+        .singleWhere((event) => event.kind == 'barcode_silent');
+    expect(silentEvent.extra, <String, Object?>{
       'code': 'QR12345678901',
       'format': 'qr',
       'reason': 'unsupportedFormat',
+      'count': 1,
+      'frames': 1,
     });
+    expect(controller.rejectedBarcodeMessage, isNull);
 
     controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
       const NativeBarcodeCandidate(
@@ -640,6 +1176,103 @@ void main() {
     expect(controller.candidateCode, 'YT123456789012');
   });
 
+  test('二维码停留画面时静默日志按码节流并累计帧数', () async {
+    await controller.initialize();
+    await controller.startWork();
+
+    // 面单二维码会一直停在画面里等条形码：逐帧写盘会在十几秒内挤掉整个诊断环。
+    for (int i = 0; i < 30; i++) {
+      controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+        const NativeBarcodeCandidate(
+          value: 'QR12345678901',
+          area: 300,
+          format: 'qr',
+        ),
+      ]);
+    }
+    expect(
+      runtimeLog.events.where((event) => event.kind == 'barcode_silent'),
+      hasLength(1),
+      reason: '同一个二维码 3 秒内只写一条诊断',
+    );
+
+    // 换成另一个静默码立即写盘，并把节流掉的帧数一起带出去。
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: '6901234567890',
+        area: 300,
+        format: 'ean13',
+      ),
+    ]);
+    final List<({String kind, Map<String, Object?> extra})> silentEvents =
+        runtimeLog.events
+            .where((event) => event.kind == 'barcode_silent')
+            .toList();
+    expect(silentEvents, hasLength(2));
+    expect(silentEvents.last.extra['code'], '6901234567890');
+    expect(silentEvents.last.extra['format'], 'ean13');
+    // 首帧写了 1 条，其余 29 帧被节流，加上本帧共 30。
+    expect(silentEvents.last.extra['frames'], 30);
+  });
+
+  test('配对时同帧有面单条码也优先试电脑二维码', () async {
+    await controller.initialize();
+    controller.beginComputerPairing();
+
+    // 运单码排在前面时，只试第一个候选会让这一帧被运单码占住。
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: 'YT123456789012',
+        area: 5000,
+        format: 'code128',
+      ),
+      const NativeBarcodeCandidate(
+        value: 'http://192.168.1.20:5280/pair?token=abc',
+        area: 100,
+        format: 'qr',
+      ),
+    ]);
+
+    expect(controller.pairingMessage, '已识别电脑二维码，正在连接…');
+    controller.cancelComputerPairing();
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  test('同帧二维码排在指令码前面时指令码仍然生效', () async {
+    await controller.initialize();
+
+    // 指令码贴在面单旁边很常见：只看第一个候选会让二维码挡住指令码。
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: 'https://example.com/label',
+        area: 5000,
+        format: 'qr',
+      ),
+      const NativeBarcodeCandidate(value: 'BACK', area: 100, format: 'code128'),
+    ]);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(controller.operationMode, RecordingOperationMode.returnGoods);
+  });
+
+  test('京东同帧裸号面积更大时仍选对应多包裹号', () async {
+    await controller.initialize();
+    await controller.startWork();
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: 'JD123456789012',
+        area: 300,
+        format: 'code128',
+      ),
+      const NativeBarcodeCandidate(
+        value: 'JD123456789012-1-2-',
+        area: 200,
+        format: 'code128',
+      ),
+    ]);
+    expect(controller.candidateCode, 'JD123456789012-1-2-');
+  });
+
   test('开始工作后接受顺丰 Code39 面单码', () async {
     await controller.initialize();
     await controller.startWork();
@@ -654,6 +1287,38 @@ void main() {
 
     expect(controller.candidateCode, 'SF6048285539252');
     expect(controller.rejectedBarcodeMessage, isNull);
+  });
+
+  testWidgets('同码停录在最后一帧补全包裹号且只保存一个视频', (WidgetTester tester) async {
+    camera.fullSupported = true;
+    try {
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+        await controller.setWorkMode(WorkMode.sameCodeStop);
+        await controller.startWork();
+      });
+      await _confirmBarcode(tester, controller, 'JD123456789012');
+      await _waitUntil(
+        tester,
+        () => camera.startWorkCalls == 1 && controller.isRecording,
+      );
+      // Both aliases remain the same visible label, so this must not stop it.
+      await _confirmBarcode(tester, controller, 'JD123456789012-1-2-');
+      expect(camera.stopWorkCalls, 0);
+      controller.handleNativeBarcodeFrameForTesting([]);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 3100)),
+      );
+      await _confirmBarcode(tester, controller, 'JD123456789012-1-2-');
+      await _waitUntil(tester, () => controller.sessions.isNotEmpty);
+      expect(controller.sessions.single.displayCode, 'JD123456789012-1-2-');
+      expect(camera.splitCalls, 0);
+      expect(camera.stopWorkCalls, 1);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
   });
 
   testWidgets('原生录像开始前已暂停旧共享文件迁移', (WidgetTester tester) async {
@@ -675,6 +1340,115 @@ void main() {
       );
 
       expect(camera.migrationPausedWhenRecordingStarted, isTrue);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
+  });
+
+  testWidgets('工作期间空间不足会继续回收而不是马上停录', (WidgetTester tester) async {
+    camera.fullSupported = true;
+    try {
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+        await controller.startWork();
+      });
+      await _confirmBarcode(tester, controller, 'YT123456789011');
+      await _waitUntil(
+        tester,
+        () => controller.currentCode == 'YT123456789011',
+        reason: 'first barcode should start the native recording',
+      );
+      // 巡检第一轮只清掉一部分空间：应当继续清理，而不是立刻停止录像。
+      backupPlatform.reclaimResults.addAll(<Map<Object?, Object?>>[
+        <Object?, Object?>{
+          'availableBytes': 1 << 30,
+          'availableBytesBefore': 1 << 30,
+          'freedBytes': 700 << 20,
+          'deletedCount': 12,
+          'warning': true,
+          'insufficient': true,
+        },
+        <Object?, Object?>{
+          'availableBytes': 4 << 30,
+          'availableBytesBefore': 1 << 30,
+          'freedBytes': 3 << 30,
+          'deletedCount': 6,
+          'warning': false,
+          'insufficient': false,
+        },
+      ]);
+
+      await tester.runAsync(controller.checkStorageWhileWorkingForTesting);
+
+      expect(controller.isWorking, isTrue);
+      expect(camera.stopWorkCalls, 0);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
+  });
+
+  test('清理确实没有进展时才按策略停止录像', () async {
+    await controller.initialize();
+    await controller.retryCapabilityProbe();
+    await controller.startWork();
+    backupPlatform.reclaimResults.addAll(<Map<Object?, Object?>>[
+      <Object?, Object?>{
+        'availableBytes': 1 << 30,
+        'availableBytesBefore': 1 << 30,
+        'freedBytes': 0,
+        'deletedCount': 0,
+        'warning': true,
+        'insufficient': true,
+      },
+    ]);
+
+    await controller.checkStorageWhileWorkingForTesting();
+    final DateTime deadline = DateTime.now().add(const Duration(seconds: 3));
+    while (controller.isWorking && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+
+    expect(controller.isWorking, isFalse);
+  });
+
+  testWidgets('切段遇到空间不足会先回收再重试，不中断当前录像', (WidgetTester tester) async {
+    camera.fullSupported = true;
+    try {
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+        await controller.startWork();
+      });
+      await _confirmBarcode(tester, controller, 'YT123456789011');
+      await _waitUntil(
+        tester,
+        () => controller.currentCode == 'YT123456789011',
+        reason: 'first barcode should start the native recording',
+      );
+
+      // 下一次切段先被空间拦住：回收出空间后应当自动重试成功，而不是停掉录像。
+      camera.storageLowSplitsRemaining = 1;
+      backupPlatform.reclaimResults.add(<Object?, Object?>{
+        'availableBytes': 4 << 30,
+        'availableBytesBefore': 1 << 30,
+        'freedBytes': 3 << 30,
+        'deletedCount': 4,
+        'warning': false,
+        'insufficient': false,
+      });
+
+      await _confirmBarcode(tester, controller, 'YT123456789012');
+      await _waitUntil(
+        tester,
+        () => camera.splitCalls == 2,
+        reason: '回收空间后必须重试原生切段',
+      );
+
+      expect(controller.isWorking, isTrue);
+      expect(controller.errorMessage, isNull);
     } finally {
       await _stopWorkIfNeeded(tester, controller);
       await tester.pump(const Duration(seconds: 4));
@@ -1065,6 +1839,113 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
     }
+  });
+
+  testWidgets('关闭添加水印后原生要求补录也不再烧录水印', (WidgetTester tester) async {
+    camera.fullSupported = true;
+    try {
+      await tester.runAsync(() async {
+        await repository.saveWatermarkEnabled(false);
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+        await controller.startWork();
+      });
+
+      expect(controller.watermarkEnabled, isFalse);
+      expect(camera.lastInitializeWatermarkEnabled, isFalse);
+
+      // 原生即使上报"需要补录水印"，关闭开关后也直接按最终成片处理。
+      camera.stopWatermarkDisposition =
+          NativeWatermarkDisposition.postProcessRequired;
+      await _confirmBarcode(tester, controller, 'JD123456789012');
+      await _waitUntil(
+        tester,
+        () => camera.startWorkCalls == 1 && controller.isRecording,
+      );
+      await _stopWorkIfNeeded(tester, controller);
+      await _waitUntil(tester, () => controller.sessions.isNotEmpty);
+      // 补录水印若被触发会异步落库，这里给后台任务留出调度机会。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+
+      expect(
+        controller.sessions.single.watermarkStatus,
+        WatermarkProcessingStatus.completed,
+      );
+      expect(watermarkSink.applyCalls, 0);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
+  });
+
+  testWidgets('保留添加水印时原生要求补录会走水印导出', (WidgetTester tester) async {
+    camera.fullSupported = true;
+    try {
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.retryCapabilityProbe();
+        await controller.startWork();
+      });
+
+      expect(controller.watermarkEnabled, isTrue);
+      expect(camera.lastInitializeWatermarkEnabled, isTrue);
+
+      camera.stopWatermarkDisposition =
+          NativeWatermarkDisposition.postProcessRequired;
+      await _confirmBarcode(tester, controller, 'JD123456789012');
+      await _waitUntil(
+        tester,
+        () => camera.startWorkCalls == 1 && controller.isRecording,
+      );
+      await _stopWorkIfNeeded(tester, controller);
+      await _waitUntil(tester, () => watermarkSink.applyCalls == 1);
+
+      expect(watermarkSink.applyCalls, 1);
+    } finally {
+      await _stopWorkIfNeeded(tester, controller);
+      await tester.pump(const Duration(seconds: 4));
+    }
+  });
+
+  test('运行中关闭添加水印后按关闭状态重建相机', () async {
+    camera.fullSupported = true;
+    // 切换开关会重建相机（先释放再初始化），所以这里要给出可重建的服务工厂。
+    final PackingSessionController reconfiguring = PackingSessionController(
+      repository: testRepository(root),
+      speechService: _FakeSpeechSink(),
+      maxVolumeService: _FakeMaxVolumeSink(),
+      orderInfoReceiver: _FakeOrderReceiverSink(),
+      videoWatermarkService: _FakeWatermarkSink(),
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.continuousCameraRecording,
+        PlatformCapability.cameraCapabilityNegotiation,
+      }),
+      cameraService: ContinuousCameraService(platform: camera),
+      cameraServiceFactory: () => ContinuousCameraService(platform: camera),
+    );
+    addTearDown(() async {
+      await reconfiguring.shutdown();
+      reconfiguring.dispose();
+    });
+    await reconfiguring.initialize();
+    await reconfiguring.retryCapabilityProbe();
+    expect(reconfiguring.watermarkEnabled, isTrue);
+    expect(camera.lastInitializeWatermarkEnabled, isTrue);
+
+    await reconfiguring.setWatermarkEnabled(false);
+
+    // 开关一旦关闭，重建后的相机必须收到关闭状态：相机初始化会从设置文件回填
+    // 这个开关，回填结果不能把用户刚关闭的水印又打开。
+    expect(reconfiguring.watermarkEnabled, isFalse);
+    expect(camera.lastInitializeWatermarkEnabled, isFalse);
+    expect((await repository.loadSettings()).watermarkEnabled, isFalse);
+
+    await reconfiguring.setWatermarkEnabled(true);
+
+    expect(reconfiguring.watermarkEnabled, isTrue);
+    expect(camera.lastInitializeWatermarkEnabled, isTrue);
   });
 }
 

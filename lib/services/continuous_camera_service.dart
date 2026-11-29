@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/recording_spec.dart';
@@ -319,7 +320,11 @@ class ContinuousCameraService {
           platform ??
           (channel != null
               ? _LegacyCameraPlatform(channel)
-              : AppContainer.forCurrentPlatform().camera) {
+              : AppContainer.forCurrentPlatform().camera),
+      _controlChannel =
+          channel ??
+          const MethodChannel('app.packingproof.mobile/continuous_camera'),
+      _controlChannelIsExplicit = channel != null {
     _platform.onBarcodeBatch = (List<NativeBarcodeCandidate> candidates) {
       onBarcodeFrame?.call(candidates);
     };
@@ -338,6 +343,8 @@ class ContinuousCameraService {
   }
 
   final CameraPlatform _platform;
+  final MethodChannel _controlChannel;
+  final bool _controlChannelIsExplicit;
 
   void Function(List<NativeBarcodeCandidate> candidates)? onBarcodeFrame;
   void Function(String message)? onError;
@@ -350,6 +357,7 @@ class ContinuousCameraService {
     RecordingSpecPreset recordingSpec = RecordingSpecPreset.hd1080p30,
     RecordingOrientation recordingOrientation = RecordingOrientation.portrait,
     String capabilityMode = 'unverified',
+    bool watermarkEnabled = true,
   }) {
     if (_platform is PigeonCameraPlatform) {
       return _platform.initialize(
@@ -357,12 +365,14 @@ class ContinuousCameraService {
         recordingSpec: recordingSpec.storageValue,
         recordingOrientation: recordingOrientation,
         capabilityMode: capabilityMode,
+        watermarkEnabled: watermarkEnabled,
       );
     }
     return _platform.initialize(
       videoCodec: videoCodec.storageValue,
       recordingSpec: recordingSpec.storageValue,
       capabilityMode: capabilityMode,
+      watermarkEnabled: watermarkEnabled,
     );
   }
 
@@ -396,6 +406,24 @@ class ContinuousCameraService {
   Future<void> setWorkScanEnabled(bool enabled) =>
       _platform.setWorkScanEnabled(enabled);
 
+  /// 候选码出现时临时提速确认；确认成功或超时后回到默认节奏。
+  ///
+  /// Android 原生相机实现了该通道；其他平台暂时保持无操作。
+  Future<void> setAnalysisBoost(bool active) async {
+    if (!_controlChannelIsExplicit &&
+        defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      await _controlChannel.invokeMethod<void>(
+        'setAnalysisBoost',
+        <String, Object>{'active': active},
+      );
+    } on MissingPluginException {
+      // 测试或未注册通道时忽略，不影响相机主流程。
+    }
+  }
+
   Future<void> setPreviewActive(bool active) =>
       _platform.setPreviewActive(active);
 
@@ -405,7 +433,28 @@ class ContinuousCameraService {
   Future<ContinuousCameraInitialization> switchCamera() =>
       _platform.switchCamera();
 
-  Future<List<NativeCameraLens>> listCameras() => _platform.listCameras();
+  Future<List<NativeCameraLens>> listCameras() async {
+    final List<NativeCameraLens> lenses = await _platform.listCameras();
+    return _sortedBackLenses(lenses);
+  }
+
+  /// 统一两端镜头顺序：倍率升序，超广角在最左、主摄居中、长焦在右。
+  ///
+  /// iOS 的 DiscoverySession 顺序没有文档保证，不能直接照搬原生顺序；
+  /// Android 原本已按焦距升序，这里保持同一口径。
+  static List<NativeCameraLens> _sortedBackLenses(
+    List<NativeCameraLens> lenses,
+  ) {
+    final List<NativeCameraLens> sorted = List<NativeCameraLens>.of(lenses);
+    sorted.sort((NativeCameraLens a, NativeCameraLens b) {
+      final int byZoom = a.zoomRatio.compareTo(b.zoomRatio);
+      if (byZoom != 0) return byZoom;
+      final int byFocalLength = a.focalLength.compareTo(b.focalLength);
+      if (byFocalLength != 0) return byFocalLength;
+      return a.cameraId.compareTo(b.cameraId);
+    });
+    return sorted;
+  }
 
   Future<ContinuousCameraInitialization> switchToCamera(String cameraId) =>
       _platform.switchToCamera(cameraId);
@@ -452,6 +501,7 @@ class _LegacyCameraPlatform implements CameraPlatform {
     String recordingSpec = 'hd1080p30',
     RecordingOrientation recordingOrientation = RecordingOrientation.portrait,
     String capabilityMode = 'unverified',
+    bool watermarkEnabled = true,
   }) async {
     final Map<Object?, Object?> values = (await _channel
         .invokeMethod<Map<Object?, Object?>>('initialize', <String, Object>{
@@ -459,6 +509,7 @@ class _LegacyCameraPlatform implements CameraPlatform {
           'recordingSpec': recordingSpec,
           'recordingOrientation': recordingOrientation.storageValue,
           'capabilityMode': capabilityMode,
+          'watermarkEnabled': watermarkEnabled,
         }))!;
     return ContinuousCameraInitialization.fromMap(values);
   }

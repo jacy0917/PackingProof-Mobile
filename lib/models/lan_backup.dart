@@ -3,6 +3,11 @@ import 'dart:io';
 import 'recording_session.dart';
 import 'recording_operation_mode.dart';
 import 'order_info.dart';
+import 'backup_storage_policy.dart';
+
+// 存储阈值与提示数值统一由 BackupStoragePolicy 提供；这里转出，便于本模型与
+// 会话控制器的 part 文件直接引用，不必在各处重复导入。
+export 'backup_storage_policy.dart';
 
 enum LanBackupJobState { pending, uploading, paused, completed, failed }
 
@@ -40,6 +45,55 @@ enum LanBackupRecoveryAction {
   updateComputer,
 }
 
+/// 整文件重传类失败每个任务每个周期允许的自动重排上限：上传任务过期、整文件校验
+/// 失败和未分类失败都会重新传送整个文件，与协议里「整文件最多尝试 3 次」保持一致。
+const int lanBackupAutoRetryAttemptLimit = 3;
+
+/// 播放页展示的备份状态：是否已备份（与录像列表同一判定）与当前备份任务。
+///
+/// 只在播放页第一次打开时取一次列表值是不够的：手动上传期间任务会在
+/// 排队、上传、完成之间变化，卡片必须跟着它刷新。
+class LanBackupPlaybackStatus {
+  const LanBackupPlaybackStatus({required this.backedUp, this.job});
+
+  /// 对当前连接电脑是否已备份（电脑端录像记录可用才算）。
+  final bool backedUp;
+
+  /// 当前备份任务；还没有任务时为 null。
+  final LanBackupJob? job;
+}
+
+/// 播放页手动上传一条录像的结果，页面据此给出准确提示。
+enum LanBackupManualUploadResult {
+  /// 已重新排队，正在传到电脑。
+  uploading,
+
+  /// 主机不在线（没配对、Wi-Fi 不通或电脑没响应），稍后再试。
+  hostOffline,
+
+  /// 这条录像已经在传，不需要重复排队。
+  alreadyUploading,
+
+  /// 本机原片不可用（已被清理或被替换），无法上传。
+  sourceUnavailable;
+
+  String get message => switch (this) {
+    LanBackupManualUploadResult.uploading => '已开始上传到电脑',
+    LanBackupManualUploadResult.hostOffline => '主机不在线，请连接主机后重试',
+    LanBackupManualUploadResult.alreadyUploading => '正在上传到电脑',
+    LanBackupManualUploadResult.sourceUnavailable => '本机原片不可用，无法上传',
+  };
+
+  /// 上传中与正在上传，播放页卡片本身就会显示进度，不必再弹一次提示；
+  /// 被拦住的情况（主机不在线、原片不可用）才需要告诉操作员原因。
+  bool get needsToast => switch (this) {
+    LanBackupManualUploadResult.uploading ||
+    LanBackupManualUploadResult.alreadyUploading => false,
+    LanBackupManualUploadResult.hostOffline ||
+    LanBackupManualUploadResult.sourceUnavailable => true,
+  };
+}
+
 extension LanBackupFailureRecovery on LanBackupFailureKind {
   LanBackupRecoveryAction get recoveryAction => switch (this) {
     LanBackupFailureKind.credentialInvalid ||
@@ -49,6 +103,27 @@ extension LanBackupFailureRecovery on LanBackupFailureKind {
     LanBackupFailureKind.incompatibleVersion =>
       LanBackupRecoveryAction.retryConnection,
     _ => LanBackupRecoveryAction.retryBackup,
+  };
+
+  /// 与 Android `LanBackupFailurePolicy.shouldAutoRetry` 一致的暂时性失败集合：
+  /// 电脑或网络恢复后应当自动重新排队，不需要操作员手动点重试。
+  bool get autoRetryable => switch (this) {
+    LanBackupFailureKind.offlineOrTimeout ||
+    LanBackupFailureKind.temporaryService ||
+    LanBackupFailureKind.storageUnavailable => true,
+    _ => false,
+  };
+
+  /// 可以靠重新排队自愈、但每次都要整文件重新校验或重新建上传任务的失败。
+  ///
+  /// 这些失败原生侧不会自己恢复，只能由 Dart 侧重新排队；因为一次重排可能重传整
+  /// 个文件，每个任务每个周期只自动重排 [lanBackupAutoRetryAttemptLimit] 次，超过
+  /// 后保留人工「重试备份」入口，避免坏文件反复吃掉流量。
+  bool get limitedAutoRetryable => switch (this) {
+    LanBackupFailureKind.uploadExpired ||
+    LanBackupFailureKind.verificationFailed ||
+    LanBackupFailureKind.unknown => true,
+    _ => false,
   };
 
   String get recoveryLabel => switch (this) {
@@ -296,6 +371,10 @@ class StorageSpaceResult {
   final int deletedCount;
   final bool warning;
   final bool insufficient;
+
+  /// 空间不足导致无法开始录像时展示给操作员的说明。
+  String get insufficientMessage =>
+      BackupStoragePolicy.insufficientToStartMessage;
 }
 
 /// 播放/备份诊断用的网络状态快照（无信号时字段为 null）。

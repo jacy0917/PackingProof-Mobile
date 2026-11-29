@@ -10,12 +10,14 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
   set _nativeInitialization(ContinuousCameraInitialization? value);
   set _cameraController(CameraController? value);
   bool get _supportsCameraCapabilityNegotiation;
+  @override
   bool get isCameraReady;
   @override
   bool get isWorking;
   @override
   bool get isBusy;
   set _cameraNotice(String? value);
+  set _cameraNoticeWarning(bool value);
 
   Future<void> _reloadRecentSessions();
   Future<void> _initializeBackgroundServices(AppSettings settings);
@@ -30,12 +32,25 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
   List<NativeCameraLens> _backCameraLenses = const <NativeCameraLens>[];
   Timer? _cameraNoticeTimer;
   Timer? _diagnosticsTimer;
+  Timer? _microphoneBusyRetryTimer;
+  int _microphoneBusyRetries = 0;
+
+  /// 麦克风被其他应用占用时的自动重试节奏：先等 2 秒，再等 6 秒。
+  static const List<Duration> _microphoneBusyRetryDelays = <Duration>[
+    Duration(seconds: 2),
+    Duration(seconds: 6),
+  ];
   bool _diagnosticsCaptureRunning = false;
   String? _pendingDiagnosticsTrigger;
-  bool _nativeRecordingFallback = false;
   @override
   CameraCapabilityMode _capabilityMode = CameraCapabilityMode.unverified;
   Map<String, Object?>? _capabilityState;
+  CameraCapabilityPreference _shippingCapabilityPreference =
+      CameraCapabilityPreference.full;
+  CameraCapabilityPreference _returnCapabilityPreference =
+      CameraCapabilityPreference.full;
+  CameraCapabilityPreference _capabilityPreference =
+      CameraCapabilityPreference.full;
   bool _capabilityProbeRunning = false;
   // Accessed through the app-support mixin's public projection.
   // ignore: unused_field
@@ -95,11 +110,33 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
       _backedRetention = settings.backedRetention;
       _returnUnbackedRetention = settings.returnUnbackedRetention;
       _returnBackedRetention = settings.returnBackedRetention;
+      _storagePressurePolicy = settings.storagePressurePolicy;
       _recordAudioEnabled = settings.recordAudioEnabled;
+      // 诊断：相机初始化会从设置文件回填这个开关，如果和内存里的值不同，
+      // 说明有人（多半是不该动的）把它改回去了 —— 记一笔好定位。
+      final bool watermarkBeforeInit = _watermarkEnabled;
+      _watermarkEnabled = settings.watermarkEnabled;
+      if (watermarkBeforeInit != _watermarkEnabled) {
+        unawaited(
+          _runtimeLog.log(
+            kind: 'watermark_flag',
+            extra: <String, Object?>{
+              'where': 'camera_init_refill',
+              'before': watermarkBeforeInit,
+              'after': _watermarkEnabled,
+            },
+          ),
+        );
+      }
       _manualTrackingValidationEnabled =
           settings.manualTrackingValidationEnabled;
-      _nativeRecordingFallback = settings.nativeRecordingFallback;
+      _shippingCapabilityPreference =
+          settings.shippingCameraCapabilityPreference;
+      _returnCapabilityPreference = settings.returnCameraCapabilityPreference;
+      _capabilityPreference = _cameraCapabilityPreferenceFor(_operationMode);
       _capabilityState = settings.cameraCapabilityState;
+      _scanBeepEnabled = settings.scanBeepEnabled;
+      _scanQrCodes = settings.scanQrCodes;
       _preferredVideoCodec = settings.preferredVideoCodec;
       _recordingSpec = settings.recordingSpec;
       _availableRecordingSpecs = const <RecordingSpecPreset>[
@@ -163,6 +200,7 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
                 recordingSpec: _recordingSpec,
                 recordingOrientation: _recordingOrientation,
                 capabilityMode: _provisionalCapabilityMode().wireValue,
+                watermarkEnabled: _watermarkEnabled,
               )
               .timeout(
                 const Duration(seconds: 15),
@@ -204,8 +242,12 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
         if (_phase == PackingSessionPhase.error) {
           return;
         }
+        _microphoneBusyRetries = 0;
+        _microphoneBusyRetryTimer?.cancel();
         _speechService.resetIncidents();
         _setPhase(PackingSessionPhase.ready);
+        // 待机状态也保持面单识别：扫到面单直接开始工作。
+        unawaited(_syncWorkScanForCamera());
         return;
       }
       final List<CameraDescription> cameras = await availableCameras();
@@ -241,10 +283,17 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
       _speechService.resetIncidents();
     } on PlatformException catch (error) {
       _recordInitFailure(error.code, error.message ?? '');
-      _errorMessage = error.code == 'permission_denied'
-          ? '需要摄像头${_recordAudioEnabled ? '和麦克风' : ''}权限才能工作\n请允许权限后重试'
-          : '摄像头初始化失败，请重试\n${error.message ?? error.code}';
+      final bool microphoneBusy = MicrophoneBusyPolicy.matches(error);
+      if (microphoneBusy) {
+        _errorMessage = MicrophoneBusyPolicy.notice;
+      } else {
+        _errorMessage = error.code == 'permission_denied'
+            ? '需要摄像头${_recordAudioEnabled ? '和麦克风' : ''}权限才能工作\n请允许权限后重试'
+            : '摄像头初始化失败，请重试\n${error.message ?? error.code}';
+      }
       _setPhase(PackingSessionPhase.error);
+      if (microphoneBusy) _speakErrorMessage(MicrophoneBusyPolicy.speechText);
+      if (microphoneBusy) _scheduleMicrophoneBusyRetry();
     } on CameraException catch (error) {
       _recordInitFailure(error.code, error.description ?? '');
       _setCameraError(error);
@@ -301,6 +350,26 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
     await initialize(force: true);
   }
 
+  /// 麦克风被其他应用占用时，应用自己按 2 秒、6 秒的节奏再试两次：
+  /// 对方一释放音频会话就自动恢复，操作员不用盯着错误页手动重试。
+  void _scheduleMicrophoneBusyRetry() {
+    if (_disposed || !_supportsNativeCamera) return;
+    if (_microphoneBusyRetries >= _microphoneBusyRetryDelays.length) return;
+    final Duration delay = _microphoneBusyRetryDelays[_microphoneBusyRetries];
+    _microphoneBusyRetries++;
+    _microphoneBusyRetryTimer?.cancel();
+    _microphoneBusyRetryTimer = Timer(delay, () {
+      if (_disposed || isWorking || isBusy) return;
+      unawaited(
+        _cameraDiagnostics.recordEvent(
+          kind: 'microphone_busy_retry',
+          extra: <String, Object?>{'delayMs': delay.inMilliseconds},
+        ),
+      );
+      unawaited(retryInitialize());
+    });
+  }
+
   /// 设置页「重新检测」：仅空闲时可用，探测期间阻塞开始工作。
   Future<void> retryCapabilityProbe() async {
     if (_disposed ||
@@ -310,6 +379,14 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
       return;
     }
     if (isWorking || isBusy || _capabilityProbeRunning) return;
+    if (_capabilityPreference != CameraCapabilityPreference.full) {
+      // 手动锁定会让探测结果无法生效，重新检测前把当前业务模式恢复到扫码预览。
+      _capabilityPreference = CameraCapabilityPreference.full;
+      _setCameraCapabilityPreference(
+        _operationMode,
+        CameraCapabilityPreference.full,
+      );
+    }
     _errorMessage = null;
     _setPhase(PackingSessionPhase.initializing);
     _capabilityProbeMessage = '正在重新检测摄像头能力';
@@ -324,6 +401,76 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
       _setPhase(PackingSessionPhase.ready);
     }
     notifyListeners();
+  }
+
+  /// 设置页：手动选择摄像头工作模式。
+  ///
+  /// 选择直接锁到对应能力并立即下发原生相机：原生只是记下模式，
+  /// 下一次开始工作时按它重建会话，所以不需要退出设置页就能生效。
+  Future<void> setCameraCapabilityPreference(
+    CameraCapabilityPreference preference,
+  ) => setCameraCapabilityPreferenceFor(_operationMode, preference);
+
+  /// 设置页：分别保存发货与退货对应的工作模式。
+  Future<void> setCameraCapabilityPreferenceFor(
+    RecordingOperationMode mode,
+    CameraCapabilityPreference preference,
+  ) async {
+    final bool currentMode = mode == _operationMode;
+    if (_disposed ||
+        isWorking ||
+        isBusy ||
+        _capabilityProbeRunning ||
+        _cameraCapabilityPreferenceFor(mode) == preference) {
+      return;
+    }
+    _setCameraCapabilityPreference(mode, preference);
+    if (currentMode) {
+      _capabilityPreference = preference;
+      _capabilityMode = preference.lockedMode;
+      notifyListeners();
+    }
+    await _repository.saveCameraCapabilityPreference(mode, preference);
+    if (currentMode) {
+      await _pushCapabilityModeToNative();
+    }
+  }
+
+  @override
+  Future<void> _syncCameraPreferenceForOperationMode() async {
+    if (_disposed || isRecording || isBusy || _capabilityProbeRunning) return;
+    _capabilityPreference = _cameraCapabilityPreferenceFor(_operationMode);
+    _capabilityMode = _capabilityPreference.lockedMode;
+    notifyListeners();
+    if (_supportsCameraCapabilityNegotiation) {
+      await _pushCapabilityModeToNative();
+    }
+  }
+
+  CameraCapabilityPreference _cameraCapabilityPreferenceFor(
+    RecordingOperationMode mode,
+  ) => mode == RecordingOperationMode.returnGoods
+      ? _returnCapabilityPreference
+      : _shippingCapabilityPreference;
+
+  void _setCameraCapabilityPreference(
+    RecordingOperationMode mode,
+    CameraCapabilityPreference preference,
+  ) {
+    if (mode == RecordingOperationMode.returnGoods) {
+      _returnCapabilityPreference = preference;
+    } else {
+      _shippingCapabilityPreference = preference;
+    }
+  }
+
+  Future<void> _pushCapabilityModeToNative() async {
+    try {
+      await _nativeCamera?.setCapabilityMode(_capabilityMode.wireValue);
+    } on Object {
+      // broad-catch: 下发失败时保留用户选择，原生沿用当前模式继续工作，
+      // 下一次开始工作会重新读取能力模式。
+    }
   }
 
   void _handleNativeProbeFinished(Map<Object?, Object?> results) {
@@ -347,9 +494,9 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
 
   void _handleNativeRecordingFallback(
     Map<Object?, Object?> info, {
-    bool persist = true,
+    bool recordDiagnostics = true,
   }) {
-    if (persist) {
+    if (recordDiagnostics) {
       unawaited(
         _cameraDiagnostics.recordEvent(
           kind: 'recording_fallback',
@@ -358,66 +505,59 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
       );
     }
     final String mode = '${info['mode'] ?? ''}';
+    bool degradedFromFull = false;
     if (mode == 'encoder_analysis') {
       _capabilityMode = CameraCapabilityMode.encoderAnalysis;
-      if (persist && !_nativeRecordingFallback) {
-        _nativeRecordingFallback = true;
-        _runInBackground(_repository.saveNativeRecordingFallback(true));
+      if (_capabilityPreference == CameraCapabilityPreference.full) {
+        // 用户要的是「扫码预览」，原生真的停摆降级：把当前操作模式落到「不预览」，
+        // 让界面和实际跑的一致，并顺手存进设置，下次启动直接按降级后的模式开始。
+        // 误判也不要紧：用户在下拉里改回来就会覆盖它。
+        degradedFromFull = true;
+        _capabilityPreference = CameraCapabilityPreference.encoderAnalysis;
+        _setCameraCapabilityPreference(
+          _operationMode,
+          CameraCapabilityPreference.encoderAnalysis,
+        );
+        // 降级结论只影响当前发货或退货设置，另一类业务保持用户原来的选择。
+        unawaited(
+          _repository.saveCameraCapabilityPreference(
+            _operationMode,
+            _capabilityPreference,
+          ),
+        );
+        unawaited(_pushCapabilityModeToNative());
       }
-      if (persist) {
+      if (recordDiagnostics) {
         _runInBackground(_recordCapabilitySuspicion(info));
       }
     }
     notifyListeners();
-    _showCameraNotice(
-      mode == 'encoder_analysis' ? '受硬件限制，录像时预览画面会暂停，扫码和录像不受影响' : '已切换录像兼容模式',
-    );
+    if (mode != 'encoder_analysis') {
+      _showCameraNotice('已切换录像兼容模式');
+      return;
+    }
+    if (!degradedFromFull) {
+      // 用户自己选的「不预览」不是硬件结论，不要谎报成「受硬件限制」。
+      return;
+    }
+    _showCameraNotice('受硬件限制，录像时预览画面会暂停，扫码和录像不受影响');
   }
 
-  CameraCapabilityMode _provisionalCapabilityMode() {
-    if (_capabilityMode != CameraCapabilityMode.unverified &&
-        _capabilityMode != CameraCapabilityMode.unsupported) {
-      return _capabilityMode;
-    }
-    return _nativeRecordingFallback
-        ? CameraCapabilityMode.encoderAnalysis
-        : CameraCapabilityMode.unverified;
-  }
+  CameraCapabilityMode _provisionalCapabilityMode() =>
+      _capabilityPreference.lockedMode;
 
   Future<void> _resolveCameraCapability() async {
     if (_disposed || !_supportsNativeCamera || _nativeCamera == null) {
       return;
     }
-    final Map<String, Object?> identity = await _currentCameraIdentity();
+    // 先取镜头身份，顺带同步当前镜头的录制规格；不声明能力协商的平台也要走到这里。
+    await _currentCameraIdentity();
     if (!_supportsCameraCapabilityNegotiation) return;
-    if (identity.isEmpty) return;
-    final Map<String, Object?>? cached = _capabilityState;
-    final Map<String, Object?>? cachedIdentity = _identityMap(
-      cached?['identity'],
-    );
-    final bool cacheValid =
-        _identityMatches(cachedIdentity, identity) &&
-        _capabilityState?['stale'] != true;
-    if (cacheValid) {
-      final CameraCapabilityMode mode = CameraCapabilityMode.fromWire(
-        cached?['mode'],
-      );
-      if (mode != CameraCapabilityMode.unverified &&
-          mode != CameraCapabilityMode.unsupported) {
-        _capabilityMode = mode;
-        await _nativeCamera!.setCapabilityMode(mode.wireValue);
-        return;
-      }
-      if (mode == CameraCapabilityMode.unsupported) {
-        _capabilityMode = mode;
-        _errorMessage = '此设备无法同时提供预览和识别，暂时无法进行打包录像';
-        _setPhase(PackingSessionPhase.error);
-        return;
-      }
-    }
-    // 0.5.21 回归修复：首次启动不再自动阻塞式探测并持久化模式。
-    // 保留手动“重新检测”入口；平时按旧版逻辑先尝试完整三路，
-    // 只有真正发生停摆时才由原生 recordingFallback 降级。
+    // 工作模式只由用户选择决定。设备能不能三路一起跑，要在真机上跑起来才知道，
+    // 所以开机不再套用历史探测结论，避免把明明支持的机型锁在降级模式里；
+    // 真跑不动时由原生停摆降级，并把降级后的模式写回设置。
+    _capabilityMode = _capabilityPreference.lockedMode;
+    await _nativeCamera!.setCapabilityMode(_capabilityMode.wireValue);
   }
 
   Future<Map<String, Object?>> _currentCameraIdentity() async {
@@ -481,17 +621,6 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
   Map<String, Object?>? _identityMap(Object? value) {
     if (value is! Map) return null;
     return Map<String, Object?>.from(value);
-  }
-
-  bool _identityMatches(
-    Map<String, Object?>? cached,
-    Map<String, Object?> current,
-  ) {
-    if (cached == null) return false;
-    for (final String key in current.keys) {
-      if ('${cached[key]}' != '${current[key]}') return false;
-    }
-    return true;
   }
 
   Future<void> _runCapabilityProbe(
@@ -595,9 +724,7 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
     required List<Map<String, Object?>> phases,
   }) async {
     if (decision.mode == CameraCapabilityMode.unverified) {
-      _capabilityMode = _nativeRecordingFallback
-          ? CameraCapabilityMode.encoderAnalysis
-          : CameraCapabilityMode.unverified;
+      _capabilityMode = _capabilityPreference.lockedMode;
       try {
         await _nativeCamera?.setCapabilityMode(_capabilityMode.wireValue);
       } on Object {
@@ -713,10 +840,21 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
 
   @override
   void _showCameraNotice(String message) {
+    _applyCameraNotice(message, warning: false);
+  }
+
+  /// 硬件限制类提示使用黄色警告横幅。
+  void _showCameraNoticeWarning(String message) {
+    _applyCameraNotice(message, warning: true);
+  }
+
+  void _applyCameraNotice(String message, {required bool warning}) {
     _cameraNotice = message;
+    _cameraNoticeWarning = warning;
     _cameraNoticeTimer?.cancel();
     _cameraNoticeTimer = Timer(const Duration(seconds: 5), () {
       _cameraNotice = null;
+      _cameraNoticeWarning = false;
       if (!_disposed) {
         notifyListeners();
       }
@@ -769,8 +907,9 @@ mixin _PackingSessionCameraCoordinator on _PackingSessionSettingsCoordinator {
     final ContinuousCameraService? nativeCamera = _nativeCamera;
     if (nativeCamera == null) return;
     try {
-      final List<NativeCameraLens> lenses = await nativeCamera.listCameras();
-      _backCameraLenses = scannableBackLenses(lenses);
+      // 超广角（0.7x/0.5x）档位保持可选：安卓侧在该档位改用 1080p 识别流
+      // 补回条码像素密度，不再靠隐藏档位规避「扫不上」。
+      _backCameraLenses = await nativeCamera.listCameras();
     } on Object {
       // broad-catch: Failed lens enumeration hides optional switch targets;
       // the already initialized default camera remains usable.

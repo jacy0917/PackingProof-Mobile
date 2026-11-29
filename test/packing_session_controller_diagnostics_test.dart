@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -7,11 +8,16 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:packing_proof_mobile/app/app_build_config.dart';
 import 'package:packing_proof_mobile/controllers/packing_session_controller.dart';
 import 'package:packing_proof_mobile/models/app_settings.dart';
+import 'package:packing_proof_mobile/models/backup_retention_policy.dart';
+import 'package:packing_proof_mobile/models/backup_storage_policy.dart';
 import 'package:packing_proof_mobile/models/recording_orientation.dart';
+import 'package:packing_proof_mobile/models/recording_spec.dart';
+import 'package:packing_proof_mobile/models/camera_capability.dart';
 import 'package:packing_proof_mobile/models/recording_session.dart';
 import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
 import 'package:packing_proof_mobile/models/recording_video_codec.dart';
 import 'package:packing_proof_mobile/models/speech_prompt.dart';
+import 'package:packing_proof_mobile/models/work_mode.dart';
 import 'package:packing_proof_mobile/services/camera_diagnostics_service.dart';
 import 'package:packing_proof_mobile/services/continuous_camera_service.dart';
 import 'package:packing_proof_mobile/services/diagnostics_log_service.dart';
@@ -21,6 +27,18 @@ import 'package:packing_proof_mobile/services/video_watermark_service.dart';
 import 'package:packing_proof_mobile/platform/platform_capabilities.dart';
 
 import 'test_repository.dart';
+
+/// widget 测试跑在假异步里，真实文件 IO 不会完成；降级顺手落盘的那一步在这里
+/// 换成空实现，落盘行为本身由 packing_session_alternating_test 用普通测试覆盖。
+class _NoDiskCameraPreferenceRepository extends SessionRepository {
+  _NoDiskCameraPreferenceRepository({required super.rootDirectory});
+
+  @override
+  Future<void> saveCameraCapabilityPreference(
+    RecordingOperationMode operationMode,
+    CameraCapabilityPreference preference,
+  ) async {}
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -820,6 +838,97 @@ void main() {
     expect(settings.lastLoggedBuildIdentity, '0.5.23|11030|def5678');
   });
 
+  test('启动时记录全部实际生效配置并排除运行状态', () async {
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    const AppSettings expected = AppSettings(
+      workMode: WorkMode.continuousScan,
+      operationMode: RecordingOperationMode.returnGoods,
+      speechEnabled: false,
+      orderSpeechEnabled: false,
+      maxVolumeEnabled: false,
+      recordAudioEnabled: false,
+      watermarkEnabled: false,
+      manualTrackingValidationEnabled: false,
+      shippingCameraCapabilityPreference: CameraCapabilityPreference.full,
+      returnCameraCapabilityPreference: CameraCapabilityPreference.alternating,
+      cameraCapabilityState: <String, Object?>{'probe': 'completed'},
+      preferredVideoCodec: RecordingVideoCodec.h264,
+      recordingSpec: RecordingSpecPreset.hd1080p30,
+      recordingOrientation: RecordingOrientation.landscapeLeft,
+      lanBackupAutoEnabled: false,
+      galleryAutoBackupEnabled: true,
+      unbackedRetention: UnbackedRetentionPolicy.days7,
+      backedRetention: BackedRetentionPolicy.days1,
+      returnUnbackedRetention: UnbackedRetentionPolicy.days3,
+      returnBackedRetention: BackedRetentionPolicy.days1,
+      storagePressurePolicy: StoragePressurePolicy.preserveFootage,
+      minimumBarcodeLength: 13,
+      historyPageSize: 10,
+      scanBeepEnabled: true,
+      scanQrCodes: true,
+      extraValues: <String, Object?>{'futureSetting': 'enabled'},
+    );
+    await repository.saveSettings(expected);
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _FakeSpeechSink(),
+      capabilities: const PlatformCapabilities(<PlatformCapability>{}),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+      cameraDiagnostics: CameraDiagnosticsService(
+        rootProvider: () async => root,
+      ),
+    );
+
+    trackController(controller);
+    await controller.initialize();
+
+    final File file = File('${root.path}/diagnostics/runtime.jsonl');
+    final String content = await _waitForRuntimeKind(file, 'effective_config');
+    final Map<String, Object?> event =
+        (jsonDecode(
+                  content
+                      .trim()
+                      .split('\n')
+                      .lastWhere(
+                        (String line) =>
+                            line.contains('"kind":"effective_config"'),
+                      ),
+                )
+                as Map<Object?, Object?>)
+            .cast<String, Object?>();
+    final Map<Object?, Object?> config =
+        event['config']! as Map<Object?, Object?>;
+    expect(config.keys.toSet(), expected.toDiagnosticJson().keys.toSet());
+    expect(config['preferredVideoCodec'], 'h264');
+    expect(config['recordingSpec'], 'hd1080p30');
+    expect(config['recordingOrientation'], 'landscapeLeft');
+    expect(config['unbackedRetention'], 'days7');
+    expect(config['backedRetention'], 'days1');
+    expect(config['storagePressurePolicy'], 'preserveFootage');
+    expect(config['minimumBarcodeLength'], 13);
+    expect(config['historyPageSize'], 10);
+    expect(config['futureSetting'], 'enabled');
+    expect(config, isNot(contains('hiddenRemoteRecordingIds')));
+    expect(config, isNot(contains('storageNoticeState')));
+
+    await controller.setPreferredVideoCodec(RecordingVideoCodec.hevc);
+    final String updated = await _waitForRuntimeKindCount(
+      file,
+      'effective_config',
+      2,
+    );
+    expect(
+      updated
+          .trim()
+          .split('\n')
+          .lastWhere(
+            (String line) => line.contains('"kind":"effective_config"'),
+          ),
+      contains('"preferredVideoCodec":"hevc"'),
+    );
+  });
+
   test('构建身份变化时写 app_upgrade 且同版本不重复写', () async {
     final SessionRepository repository = testRepository(root);
     await repository.saveLastLoggedAppIdentity(
@@ -898,7 +1007,7 @@ void main() {
     expect(_countOccurrences(updated, '"kind":"app_upgrade"'), 1);
   });
 
-  test('任意状态识别条码都会触发独立滴声且同码不重复', () async {
+  test('扫码提示音默认关闭，打开后识别条码才响且同码不重复', () async {
     final _FakeSpeechSink speech = _FakeSpeechSink();
     final PackingSessionController controller = PackingSessionController(
       repository: testRepository(root),
@@ -910,6 +1019,13 @@ void main() {
     );
 
     trackController(controller);
+    // 默认关闭：识别到条码也不响
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(value: 'CLEAR', area: 100),
+    ]);
+    expect(speech.beepCount, 0);
+
+    await controller.setScanBeepEnabled(true);
     controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
       const NativeBarcodeCandidate(value: 'CLEAR', area: 100),
     ]);
@@ -930,6 +1046,13 @@ void main() {
       const NativeBarcodeCandidate(value: 'YT123456789012', area: 200),
     ]);
     expect(speech.beepCount, 3);
+
+    // 关掉「语音提示」后提示音照旧响：两者互不影响
+    await controller.setSpeechEnabled(false);
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(value: 'YT987654321098', area: 200),
+    ]);
+    expect(speech.beepCount, 4);
   });
 
   test('未开始工作时识别指令码立即生效且同码不重复', () async {
@@ -944,6 +1067,7 @@ void main() {
     );
 
     trackController(controller);
+    await controller.setScanBeepEnabled(true);
     controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
       const NativeBarcodeCandidate(value: 'BACK', area: 100),
     ]);
@@ -1062,8 +1186,7 @@ void main() {
     expect(controller.historyScanResult, 'YT123456789012');
   });
 
-  testWidgets('录像兼容提示 5 秒独立计时且新事件重新计时', (WidgetTester tester) async {
-    const String notice = '受硬件限制，录像时预览画面会暂停，扫码和录像不受影响';
+  test('历史搜索扫码结果取走前不会把后续帧当成工作扫码', () async {
     final PackingSessionController controller = PackingSessionController(
       repository: testRepository(root),
       speechService: _FakeSpeechSink(),
@@ -1072,30 +1195,92 @@ void main() {
         rootProvider: () async => root,
       ),
     );
+
     trackController(controller);
-    controller.handleNativeRecordingFallbackForTesting(<String, Object?>{
+    await controller.initialize();
+    controller.beginHistoryBarcodeScan();
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: 'YT123456789012',
+        area: 200,
+        format: 'code128',
+      ),
+    ]);
+    expect(controller.historyScanResult, 'YT123456789012');
+    expect(controller.historyScanActive, isFalse);
+
+    // 搜索结果还没被界面取走，预览关闭前继续送来的帧不能再走工作扫码，
+    // 否则同一张面单会被确认成待机扫码，误触发「开始录像」。
+    controller.handleNativeBarcodeFrameForTesting(<NativeBarcodeCandidate>[
+      const NativeBarcodeCandidate(
+        value: 'YT123456789012',
+        area: 200,
+        format: 'code128',
+      ),
+      const NativeBarcodeCandidate(
+        value: 'SF999999999999',
+        area: 180,
+        format: 'code128',
+      ),
+    ]);
+
+    expect(controller.isWorking, isFalse);
+    expect(controller.candidateCode, isEmpty);
+    expect(controller.historyScanResult, 'YT123456789012');
+  });
+
+  testWidgets('录像兼容提示 5 秒独立计时且新事件重新计时', (WidgetTester tester) async {
+    const String notice = '受硬件限制，录像时预览画面会暂停，扫码和录像不受影响';
+    // 一次运行里第一次真降级：提示 5 秒后自动消失
+    final SessionRepository firstRepository = _NoDiskCameraPreferenceRepository(
+      rootDirectory: root,
+    );
+    addTearDown(firstRepository.dispose);
+    final PackingSessionController first = PackingSessionController(
+      repository: firstRepository,
+      speechService: _FakeSpeechSink(),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+      cameraDiagnostics: CameraDiagnosticsService(
+        rootProvider: () async => root,
+      ),
+    );
+    trackController(first);
+    first.handleNativeRecordingFallbackForTesting(<String, Object?>{
       'mode': 'encoder_analysis',
-    }, persist: false);
-    expect(controller.cameraNotice, notice);
+    }, recordDiagnostics: false);
+    expect(first.cameraNotice, notice);
 
     await tester.pump(const Duration(seconds: 3));
-    expect(controller.cameraNotice, notice);
+    expect(first.cameraNotice, notice);
 
     await tester.pump(const Duration(seconds: 2));
-    expect(controller.cameraNotice, isNull);
+    expect(first.cameraNotice, isNull);
 
-    controller.handleNativeRecordingFallbackForTesting(<String, Object?>{
+    // 再遇到一次降级时提示重新计时。降级会把工作模式落成「不预览」，
+    // 同一次运行里不会再提示，所以这里用新的控制器模拟下一次运行。
+    final SessionRepository secondRepository =
+        _NoDiskCameraPreferenceRepository(rootDirectory: root);
+    addTearDown(secondRepository.dispose);
+    final PackingSessionController second = PackingSessionController(
+      repository: secondRepository,
+      speechService: _FakeSpeechSink(),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+      cameraDiagnostics: CameraDiagnosticsService(
+        rootProvider: () async => root,
+      ),
+    );
+    trackController(second);
+    second.handleNativeRecordingFallbackForTesting(<String, Object?>{
       'mode': 'encoder_analysis',
       'phase': 'stall_during_recording',
-    }, persist: false);
-    expect(controller.cameraNotice, notice);
+    }, recordDiagnostics: false);
+    expect(second.cameraNotice, notice);
 
     await tester.pump(const Duration(seconds: 3));
-    expect(controller.cameraNotice, notice);
+    expect(second.cameraNotice, notice);
 
     await tester.pump(const Duration(seconds: 2));
-    expect(controller.cameraNotice, isNull);
-    await tester.runAsync(controller.shutdown);
+    expect(second.cameraNotice, isNull);
   });
 }
 
@@ -1132,6 +1317,26 @@ Future<String> _waitForRuntimeKind(
     await Future<void>.delayed(const Duration(milliseconds: 50));
   }
   fail('runtime.jsonl 未在 $timeout 内记录 $kind 事件');
+}
+
+Future<String> _waitForRuntimeKindCount(
+  File file,
+  String kind,
+  int minimumCount, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final DateTime deadline = DateTime.now().add(timeout);
+  final String needle = '"kind":"$kind"';
+  while (DateTime.now().isBefore(deadline)) {
+    if (await file.exists()) {
+      final String content = await file.readAsString();
+      if (_countOccurrences(content, needle) >= minimumCount) {
+        return content;
+      }
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  fail('runtime.jsonl 未在 $timeout 内记录 $minimumCount 条 $kind 事件');
 }
 
 Future<void> _waitForWatermarkStatus(
@@ -1205,9 +1410,8 @@ class _FakeSpeechSink implements SpeechPromptSink {
 
   @override
   void playShortBeep() {
-    if (enabled) {
-      beepCount++;
-    }
+    // 提示音独立于「语音提示」开关，这里不看 enabled
+    beepCount++;
   }
 
   @override

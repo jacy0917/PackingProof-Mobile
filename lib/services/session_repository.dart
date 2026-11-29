@@ -8,6 +8,8 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/app_settings.dart';
 import '../models/backup_retention_policy.dart';
+import '../models/backup_storage_policy.dart';
+import '../models/camera_capability.dart';
 import '../models/recording_session.dart';
 import '../models/recording_operation_mode.dart';
 import '../models/recording_spec.dart';
@@ -94,6 +96,7 @@ class SessionRepository {
   Directory? _rootDirectory;
   final Future<int?> Function()? _availableRecordingStorageBytes;
   final bool Function()? _configuredSharedFileMigrationAllowed;
+  Future<void> Function(AppSettings settings)? settingsChanged;
   bool _sharedFileMigrationAllowed = false;
   late Directory _recordingsDirectory;
   late Directory _pendingRecordingsDirectory;
@@ -484,10 +487,19 @@ class SessionRepository {
     return BackupRegistrationCursor(updatedAt: value.updatedAt, id: value.id);
   }
 
+  /// 按冻结高水位分页读取可备份的录像。
+  ///
+  /// [materializeSessionFiles] 为 false 时只批量解析路径、不要求独占物化：自动重传
+  /// 只用路径匹配本机已有的备份任务，不能因为录制期间暂停了旧录像迁移而整轮扫描失败。
+  /// [skipUnavailableSessions] 为 true 时，单条录像取不到原片只跳过该条；增量游标
+  /// 仍然靠 [BackupIncrementPage.nextAfter] 前进，每次从头重扫的全库入口才能越过
+  /// 本地已删除的旧录像继续处理后面的记录。
   Future<BackupIncrementPage?> loadBackupIncrement({
     required BackupRegistrationCursor? after,
     required BackupRegistrationCursor highWatermark,
     int pageSize = 100,
+    bool materializeSessionFiles = true,
+    bool skipUnavailableSessions = false,
   }) async {
     await initialize();
     final List<RecordingBackupRow> rows = await _recordingDatabase
@@ -499,10 +511,12 @@ class SessionRepository {
           pageSize: pageSize,
         );
     if (rows.isEmpty) return null;
-    final List<RecordingSession> sessions = <RecordingSession>[];
-    for (final RecordingBackupRow row in rows) {
-      sessions.add(await prepareSessionFileForAccess(row.id));
-    }
+    final List<RecordingSession> sessions = materializeSessionFiles
+        ? await _materializeBackupSessions(
+            rows,
+            skipUnavailableSessions: skipUnavailableSessions,
+          )
+        : await _resolveBackupSessions(rows);
     final RecordingBackupRow last = rows.last;
     return BackupIncrementPage(
       sessions: sessions,
@@ -512,6 +526,50 @@ class SessionRepository {
       ),
     );
   }
+
+  /// 逐条独占物化一页录像，供增量注册与逐条入队使用。
+  Future<List<RecordingSession>> _materializeBackupSessions(
+    List<RecordingBackupRow> rows, {
+    required bool skipUnavailableSessions,
+  }) async {
+    final List<RecordingSession> sessions = <RecordingSession>[];
+    for (final RecordingBackupRow row in rows) {
+      try {
+        sessions.add(await prepareSessionFileForAccess(row.id));
+      } on RecordingFilePreparationException {
+        if (!skipUnavailableSessions) rethrow;
+        // 本地已删除或暂时无法物化的录像没有可上传的原片；整页不能因此失败，
+        // 游标按 [BackupIncrementPage.nextAfter] 继续前进。
+      }
+    }
+    return sessions;
+  }
+
+  /// 批量解析一页录像的原片路径，不做独占物化，取不到原片的记录直接跳过。
+  ///
+  /// 自动重传只需要路径来匹配本机已有的备份任务；批量解析避免逐条建索引与逐条
+  /// 查询，数量大时整轮扫描也不会拖慢界面。
+  Future<List<RecordingSession>> _resolveBackupSessions(
+    List<RecordingBackupRow> rows,
+  ) => _serializeSessionMutation(() async {
+    await initialize();
+    final List<RecordingSession> resolved = await _resolveAndRepair(
+      await _recordingDatabase.findActiveByIds(
+        rows.map((RecordingBackupRow row) => row.id).toSet(),
+      ),
+    );
+    final Map<String, RecordingSession> byId = <String, RecordingSession>{
+      for (final RecordingSession session in resolved) session.id: session,
+    };
+    final List<RecordingSession> sessions = <RecordingSession>[];
+    for (final RecordingBackupRow row in rows) {
+      final RecordingSession? session = byId[row.id];
+      if (session == null) continue;
+      if (!await File(session.filePath).exists()) continue;
+      sessions.add(session);
+    }
+    return sessions;
+  });
 
   Future<LocalRecordingStatistics> loadLocalRecordingStatistics() async {
     await initialize();
@@ -665,9 +723,13 @@ class SessionRepository {
       p.join(_recordingsDirectory.path, _dateDirectoryName(startedAt)),
     );
     await dateDirectory.create(recursive: true);
+    final String tracking = trackingNumber.trim();
     final String baseName = _sanitizeFileName(
-      '${trackingNumber.trim().isEmpty ? '未识别面单' : trackingNumber.trim()}_'
-      '${_timestamp(startedAt)}_${operationMode.label}',
+      tracking.isEmpty
+          ? '${RecordingSession.automaticName(startedAt)}_'
+                '${operationMode.fileNameLabel}'
+          : '${tracking}_${_timestamp(startedAt)}_'
+                '${operationMode.fileNameLabel}',
     );
     String destinationPath = p.join(dateDirectory.path, '$baseName.mp4');
     final File source = File(sourcePath);
@@ -941,15 +1003,15 @@ class SessionRepository {
     (AppSettings value) => value.copyWith(recordAudioEnabled: enabled),
   );
 
+  Future<void> saveWatermarkEnabled(bool enabled) => _updateSettings(
+    (AppSettings value) => value.copyWith(watermarkEnabled: enabled),
+  );
+
   Future<void> saveManualTrackingValidationEnabled(bool enabled) =>
       _updateSettings(
         (AppSettings value) =>
             value.copyWith(manualTrackingValidationEnabled: enabled),
       );
-
-  Future<void> saveNativeRecordingFallback(bool enabled) => _updateSettings(
-    (AppSettings value) => value.copyWith(nativeRecordingFallback: enabled),
-  );
 
   Future<void> saveCameraCapabilityState(Map<String, Object?> state) =>
       _updateSettings(
@@ -957,6 +1019,23 @@ class SessionRepository {
           cameraCapabilityState: Map<String, Object?>.of(state),
         ),
       );
+
+  Future<void> saveCameraCapabilityPreference(
+    RecordingOperationMode operationMode,
+    CameraCapabilityPreference preference,
+  ) => _updateSettings(
+    (AppSettings value) => operationMode == RecordingOperationMode.returnGoods
+        ? value.copyWith(returnCameraCapabilityPreference: preference)
+        : value.copyWith(shippingCameraCapabilityPreference: preference),
+  );
+
+  Future<void> saveScanBeepEnabled(bool enabled) => _updateSettings(
+    (AppSettings value) => value.copyWith(scanBeepEnabled: enabled),
+  );
+
+  Future<void> saveScanQrCodes(bool enabled) => _updateSettings(
+    (AppSettings value) => value.copyWith(scanQrCodes: enabled),
+  );
 
   Future<void> savePreferredVideoCodec(RecordingVideoCodec codec) =>
       _updateSettings(
@@ -1104,6 +1183,10 @@ class SessionRepository {
     (AppSettings value) => value.copyWith(lanBackupAutoEnabled: enabled),
   );
 
+  Future<void> saveGalleryAutoBackupEnabled(bool enabled) => _updateSettings(
+    (AppSettings value) => value.copyWith(galleryAutoBackupEnabled: enabled),
+  );
+
   Future<void> saveHiddenRemoteRecordingIds(Set<int> ids) => _updateSettings(
     (AppSettings value) => value.copyWith(hiddenRemoteRecordingIds: ids),
   );
@@ -1113,12 +1196,15 @@ class SessionRepository {
     required BackedRetentionPolicy backed,
     UnbackedRetentionPolicy returnUnbacked = UnbackedRetentionPolicy.days3,
     BackedRetentionPolicy returnBacked = BackedRetentionPolicy.days1,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   }) => _updateSettings(
     (AppSettings value) => value.copyWith(
       unbackedRetention: unbacked,
       backedRetention: backed,
       returnUnbackedRetention: returnUnbacked,
       returnBackedRetention: returnBacked,
+      storagePressurePolicy: storagePressurePolicy,
     ),
   );
 
@@ -1175,6 +1261,11 @@ class SessionRepository {
     }
     if (await backupFile.exists()) {
       await backupFile.delete();
+    }
+    try {
+      await settingsChanged?.call(settings);
+    } on Object {
+      // broad-catch: 诊断回调失败不得把已落盘的设置伪装成保存失败。
     }
   }
 

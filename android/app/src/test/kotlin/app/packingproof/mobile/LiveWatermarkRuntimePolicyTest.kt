@@ -315,4 +315,68 @@ class LiveWatermarkRuntimePolicyTest {
         assertEquals(1080, LiveWatermarkQuadPolicy.outputHeight(1920, 1080, "portrait"))
         assertEquals(1920, LiveWatermarkQuadPolicy.outputHeight(1920, 1080, "landscapeLeft"))
     }
+
+    @Test
+    fun `watermark switch off keeps the compositor free of watermark`() {
+        assertFalse(
+            LiveWatermarkActivationPolicy.useCompositorWatermark(
+                watermarkEnabled = false,
+                glPipeline = true,
+                hasCompositor = true,
+            ),
+        )
+        assertTrue(
+            LiveWatermarkActivationPolicy.useCompositorWatermark(
+                watermarkEnabled = true,
+                glPipeline = true,
+                hasCompositor = true,
+            ),
+        )
+        assertFalse(
+            LiveWatermarkActivationPolicy.useCompositorWatermark(
+                watermarkEnabled = true,
+                glPipeline = false,
+                hasCompositor = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `watermark switch off reports every segment as final cut`() {
+        assertEquals(
+            LiveWatermarkSegmentDisposition.COMPLETED,
+            LiveWatermarkActivationPolicy.effectiveDisposition(
+                watermarkEnabled = false,
+                disposition = LiveWatermarkSegmentDisposition.FAILED_PARTIAL,
+            ),
+        )
+        assertEquals(
+            LiveWatermarkSegmentDisposition.FAILED_PARTIAL,
+            LiveWatermarkActivationPolicy.effectiveDisposition(
+                watermarkEnabled = true,
+                disposition = LiveWatermarkSegmentDisposition.FAILED_PARTIAL,
+            ),
+        )
+        assertEquals(
+            LiveWatermarkSegmentDisposition.COMPLETED,
+            LiveWatermarkActivationPolicy.effectiveDisposition(
+                watermarkEnabled = true,
+                disposition = LiveWatermarkSegmentDisposition.COMPLETED,
+            ),
+        )
+    }
+
+    @Test
+    fun `idle preview clears the watermark whenever the switch is off`() {
+        assertEquals(
+            LiveWatermarkIdleAction.SHOW_TIMESTAMP,
+            LiveWatermarkActivationPolicy.idleAction(watermarkEnabled = true),
+        )
+        // 结束工作、重建会话都会回到空闲水印：关掉开关时必须清空，
+        // 否则预览会重新出现只有时间的水印。
+        assertEquals(
+            LiveWatermarkIdleAction.CLEAR,
+            LiveWatermarkActivationPolicy.idleAction(watermarkEnabled = false),
+        )
+    }
 }

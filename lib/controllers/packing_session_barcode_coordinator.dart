@@ -2,7 +2,9 @@ part of 'packing_session_controller.dart';
 
 /// 统一原生与 ML Kit 条码观察、稳定判定及工作模式动作。
 mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
+  bool get isCameraReady;
   SpeechPromptSink get _speechService;
+  Future<void> _setNativeWorkScanEnabled(bool enabled);
   ContinuousCameraService? get _nativeCamera;
   CameraCapabilityMode get _capabilityMode;
   CameraController? get _cameraController;
@@ -12,13 +14,14 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
   OrderInfoReceiverSink get _orderInfoReceiver;
   set _errorMessage(String? value);
   WorkMode get _workMode;
-  RecordingOperationMode get _operationMode;
-  set _operationMode(RecordingOperationMode value);
+  Future<void> setOperationMode(RecordingOperationMode mode);
   int get _minimumBarcodeLength;
+  bool get _scanBeepEnabled;
+  bool get _scanQrCodes;
   Duration get _analysisInterval;
   bool get _pairingScanActive;
   bool get _pairingBusy;
-
+  bool get torchEnabled;
   Future<void> _tryPairComputer(String value);
   void _showRejectedBarcodeNotice(
     RejectedBarcodeDecision decision,
@@ -43,24 +46,59 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
     required OrderInfo? nextOrderInfo,
     required void Function(BarcodeMarker marker) onSegmentStarted,
   });
-  Future<void> startWork();
+  Future<void> startWork({bool startRecordingImmediately = false});
+  Future<void> startRecording();
   Future<void> toggleTorch();
 
   final BarcodeStabilityTracker _stabilityTracker = BarcodeStabilityTracker();
   final BarcodeRecognizedBeepPolicy _recognizedBeepPolicy =
       BarcodeRecognizedBeepPolicy();
   String _candidateCode = '';
-
-  /// 最近一次确认开始录像的时间，用于同码停录保护期。
-  DateTime? _recordingConfirmedAt;
   String? _alternatingLastCompletedCode;
   DateTime? _alternatingNoCodeSince;
   String _lastRejectedBarcodeCode = '';
   DateTime? _lastRejectedBarcodeAt;
+  String? _lastSilentBarcodeCode;
+  DateTime? _lastSilentBarcodeAt;
+  int _silentBarcodeFrames = 0;
   String? _lastTriggeredCommandCode;
   bool _handlingBarcode = false;
   bool _historyScanActive = false;
   String? _historyScanResult;
+  bool _idleAutoStartRunning = false;
+  ContinuousCameraService? _workScanOwner;
+  bool _workScanEnabled = false;
+
+  /// 摄像头就绪后始终保持原生面单识别：待机时扫到面单直接开始工作，工作中正常扫码。
+  @override
+  Future<void> _syncWorkScanForCamera() async {
+    if (!_supportsNativeCamera) return;
+    final bool enabled = isCameraReady;
+    final ContinuousCameraService? camera = _nativeCamera;
+    if (camera == null) return;
+    // 摄像头实例重建后原生识别状态归零，缓存按实例失效。
+    if (identical(_workScanOwner, camera) && enabled == _workScanEnabled) {
+      return;
+    }
+    try {
+      await _setNativeWorkScanEnabled(enabled);
+      _workScanOwner = camera;
+      _workScanEnabled = enabled;
+    } on Object {
+      if (enabled) rethrow;
+    }
+  }
+
+  /// 关闭原生面单识别并同步缓存，避免停止或重建设备后状态不一致。
+  Future<void> _disableWorkScan() async {
+    _workScanOwner = _nativeCamera;
+    _workScanEnabled = false;
+    try {
+      await _setNativeWorkScanEnabled(false);
+    } on Object {
+      // 关闭失败不影响录像主流程，下一次就绪同步会纠正。
+    }
+  }
 
   void _logRejectedBarcode(RejectedBarcodeDecision decision) {
     unawaited(
@@ -75,10 +113,85 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
     );
   }
 
+  /// 静默码制（面单二维码、商品码）不打扰操作员，但必须能在导出日志里查到，
+  /// 否则"二维码扫不动条形码"这类现场问题将没有任何痕迹。
+  ///
+  /// 与被拒提示一样按码节流（[RejectedBarcodePolicy.perCodeThrottle]）：面单
+  /// 二维码会一直停在画面里等条形码，逐帧写盘会在十几秒内把 500 条诊断环全部
+  /// 挤掉，还要在录像期间持续做文件追加。节流期间只累计帧数，下次写盘带出去。
+  void _logSilentBarcodeFrame(
+    List<RejectedBarcodeCandidate> candidates,
+    DateTime now,
+  ) {
+    if (candidates.isEmpty) return;
+    final bool allSilent = candidates.every(
+      (RejectedBarcodeCandidate candidate) =>
+          !BarcodeCandidatePolicy.acknowledgesScanFeedback(
+            candidate.format,
+            allowQrCodes: _scanQrCodes,
+          ),
+    );
+    if (!allSilent) return;
+    final RejectedBarcodeCandidate largest = candidates.reduce(
+      (RejectedBarcodeCandidate a, RejectedBarcodeCandidate b) =>
+          b.area > a.area ? b : a,
+    );
+    final String code = BarcodeCandidatePolicy.normalize(largest.value);
+    _silentBarcodeFrames++;
+    if (code == _lastSilentBarcodeCode &&
+        _lastSilentBarcodeAt != null &&
+        now.difference(_lastSilentBarcodeAt!) <
+            RejectedBarcodePolicy.perCodeThrottle) {
+      return;
+    }
+    final int frames = _silentBarcodeFrames;
+    _silentBarcodeFrames = 0;
+    _lastSilentBarcodeCode = code;
+    _lastSilentBarcodeAt = now;
+    unawaited(
+      _runtimeLog.log(
+        kind: 'barcode_silent',
+        extra: <String, Object?>{
+          'code': code,
+          'format': largest.format,
+          'reason': BarcodeCandidatePolicy.rejectionForWorkScan(
+            largest.value,
+            format: largest.format,
+            minimumLength: _minimumBarcodeLength,
+            allowQrCodes: _scanQrCodes,
+          )?.name,
+          'count': candidates.length,
+          // 上次写盘以来（含本帧）被静默忽略的帧数，节流掉的帧不会凭空消失。
+          'frames': frames,
+        },
+      ),
+    );
+  }
+
+  /// 识别到候选码时请求原生提速确认；确认成功后立即回到默认节奏。
+  ///
+  /// 候选码长时间没确认时，原生侧 2 秒提速窗口会自动回落，不会一直高频。
+  void _syncAnalysisBoost(BarcodeObservation observation) {
+    final ContinuousCameraService? camera = _nativeCamera;
+    if (camera == null) return;
+    if (observation.confirmedCode.isNotEmpty) {
+      unawaited(camera.setAnalysisBoost(false));
+    } else if (observation.candidateCode.isNotEmpty) {
+      unawaited(camera.setAnalysisBoost(true));
+    }
+  }
+
   void _processNativeBarcodeFrame(List<NativeBarcodeCandidate> candidates) {
-    if (_recognizedBeepPolicy.shouldBeep(
-      candidates.map((NativeBarcodeCandidate candidate) => candidate.value),
-    )) {
+    if (_scanBeepEnabled &&
+        _recognizedBeepPolicy.shouldBeep(
+          candidates.map(
+            (NativeBarcodeCandidate candidate) =>
+                (value: candidate.value, format: candidate.format),
+          ),
+          // 除配对扫码外都不为二维码/商品码出声：它们不是可用单号。
+          skipSilentFormats: !_pairingScanActive,
+          allowQrCodes: _scanQrCodes,
+        )) {
       _speechService.playShortBeep();
       unawaited(
         _runtimeLog.log(
@@ -93,37 +206,44 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
         ),
       );
     }
-    String? visibleCode;
+    // 指令码要在整帧里找：面单二维码、商品码或运单条码可能排在指令码前面，
+    // 只看第一个候选会让指令码被同帧的其他码挡住，表现为"指令码扫不动"。
+    String? commandCode;
+    MobileBarcodeCommand? command;
     for (final NativeBarcodeCandidate candidate in candidates) {
       final String normalized = BarcodeCandidatePolicy.normalize(
         candidate.value,
       );
-      if (normalized.isNotEmpty) {
-        visibleCode = normalized;
+      if (normalized.isEmpty) {
+        continue;
+      }
+      final MobileBarcodeCommand? found =
+          BarcodeCandidatePolicy.mobileCommandFor(normalized);
+      if (found != null) {
+        commandCode = normalized;
+        command = found;
         break;
       }
     }
-    if (visibleCode != null) {
-      final MobileBarcodeCommand? command =
-          BarcodeCandidatePolicy.mobileCommandFor(visibleCode);
-      if (command != null) {
-        if (!_historyScanActive &&
-            !_pairingScanActive &&
-            !_handlingBarcode &&
-            visibleCode != _lastTriggeredCommandCode) {
-          _lastTriggeredCommandCode = visibleCode;
-          _handlingBarcode = true;
-          _runInBackground(
-            _handleMobileBarcodeCommand(command).whenComplete(() {
-              _handlingBarcode = false;
-            }),
-          );
-        }
-      } else if (_lastTriggeredCommandCode != null) {
-        // 画面换成普通码后，允许同一条指令再次触发。
-        _lastTriggeredCommandCode = null;
+    if (command != null && commandCode != null) {
+      if (!_historyScanActive &&
+          _historyScanResult == null &&
+          !_pairingScanActive &&
+          !_handlingBarcode &&
+          commandCode != _lastTriggeredCommandCode) {
+        _lastTriggeredCommandCode = commandCode;
+        _handlingBarcode = true;
+        _runInBackground(
+          _handleMobileBarcodeCommand(
+            command,
+            waitForOperationMode: false,
+          ).whenComplete(() {
+            _handlingBarcode = false;
+          }),
+        );
       }
-    } else {
+    } else if (_lastTriggeredCommandCode != null) {
+      // 整帧都没有指令码（空帧或只剩普通码）后，允许同一条指令再次触发。
       _lastTriggeredCommandCode = null;
     }
     if (_historyScanActive) {
@@ -132,6 +252,7 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
         if (BarcodeCandidatePolicy.isValidForHistoryScan(
           candidate.value,
           format: candidate.format,
+          allowQrCodes: _scanQrCodes,
         )) {
           match = candidate;
           break;
@@ -145,16 +266,39 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
       }
       return;
     }
+    if (_historyScanResult != null) {
+      // 搜索扫码结果还没被界面取走时，后续帧仍算搜索扫码：预览关闭前还会送
+      // 来几帧，落进待机扫码会把同一张面单当成工作扫码，误触发「开始录像」。
+      return;
+    }
     if (_pairingScanActive) {
       if (!_pairingBusy) {
+        // 配对时画面里常常同时有面单条码：取第一个像电脑配对二维码的候选，
+        // 否则运单码会先占住这一帧（配对尝试期间 _pairingBusy 为真），
+        // 表现为"二维码怎么都连不上电脑"。都不像时保持原行为，试第一个候选。
+        String? pairingValue;
         for (final NativeBarcodeCandidate candidate in candidates) {
-          unawaited(_tryPairComputer(candidate.value));
-          break;
+          if (_looksLikeComputerPairingQr(candidate.value)) {
+            pairingValue = candidate.value;
+            break;
+          }
+        }
+        if (pairingValue == null && candidates.isNotEmpty) {
+          pairingValue = candidates.first.value;
+        }
+        if (pairingValue != null) {
+          unawaited(_tryPairComputer(pairingValue));
         }
       }
       return;
     }
-    if (!isWorking || isBusy || _handlingBarcode) {
+    // 还没开始工作时也允许扫码：扫到面单直接开始工作并开始录像，
+    // 这样操作员不用先点一次「开始工作」。
+    if (!isWorking) {
+      _handleIdleWorkScanFrame(candidates);
+      return;
+    }
+    if (isBusy || _handlingBarcode) {
       return;
     }
     final List<RejectedBarcodeCandidate> rejectedCandidates = candidates
@@ -166,19 +310,13 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
           ),
         )
         .toList(growable: false);
-    String? validCode;
-    int largestArea = -1;
-    for (final NativeBarcodeCandidate candidate in candidates) {
-      if (BarcodeCandidatePolicy.isValidForWorkScan(
-            candidate.value,
-            format: candidate.format,
-            minimumLength: _minimumBarcodeLength,
-          ) &&
-          candidate.area > largestArea) {
-        largestArea = candidate.area;
-        validCode = BarcodeCandidatePolicy.normalize(candidate.value);
-      }
-    }
+    final String? validCode = BarcodeCandidatePolicy.selectForWorkScan(
+      candidates.map(
+        (c) => (value: c.value, area: c.area.toDouble(), format: c.format),
+      ),
+      minimumLength: _minimumBarcodeLength,
+      allowQrCodes: _scanQrCodes,
+    );
     final DateTime now = DateTime.now();
     if (_capabilityMode == CameraCapabilityMode.alternating &&
         _alternatingLastCompletedCode != null) {
@@ -194,19 +332,19 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
       now: now,
       lastCode: _lastRejectedBarcodeCode,
       lastShownAt: _lastRejectedBarcodeAt,
+      allowQrCodes: _scanQrCodes,
     );
     if (rejected != null) {
       _logRejectedBarcode(rejected);
       _showRejectedBarcodeNotice(rejected, now);
+    } else {
+      _logSilentBarcodeFrame(rejectedCandidates, now);
     }
-    final bool allowRescan = isRecording &&
-        _recordingConfirmedAt != null &&
-        now.difference(_recordingConfirmedAt!) > const Duration(seconds: 3);
     final BarcodeObservation observation = _stabilityTracker.observe(
       validCode,
       now,
-      allowLockedReconfirmation: allowRescan,
     );
+    _syncAnalysisBoost(observation);
     if (observation.confirmedCode.isNotEmpty) {
       _candidateCode = '';
       final int receivedAtMs = now.millisecondsSinceEpoch;
@@ -243,6 +381,69 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
     List<NativeBarcodeCandidate> candidates,
   ) {
     _processNativeBarcodeFrame(candidates);
+  }
+
+  /// 未开始工作时的扫码处理：确认一个面单条码后自动开始工作。
+  ///
+  /// 指令码仍然走上方的指令处理分支，这里只处理普通面单条码。
+  void _handleIdleWorkScanFrame(List<NativeBarcodeCandidate> candidates) {
+    final String? validCode = BarcodeCandidatePolicy.selectForWorkScan(
+      candidates.map(
+        (NativeBarcodeCandidate candidate) => (
+          value: candidate.value,
+          area: candidate.area.toDouble(),
+          format: candidate.format,
+        ),
+      ),
+      minimumLength: _minimumBarcodeLength,
+      allowQrCodes: _scanQrCodes,
+    );
+    if (validCode != null &&
+        BarcodeCandidatePolicy.mobileCommandFor(validCode) != null) {
+      return;
+    }
+    final DateTime now = DateTime.now();
+    final BarcodeObservation observation = _stabilityTracker.observe(
+      validCode,
+      now,
+    );
+    _syncAnalysisBoost(observation);
+    if (observation.confirmedCode.isNotEmpty &&
+        !_idleAutoStartRunning &&
+        !isBusy) {
+      _idleAutoStartRunning = true;
+      _runInBackground(
+        _startWorkFromIdleScan(observation.confirmedCode, now).whenComplete(() {
+          _idleAutoStartRunning = false;
+        }),
+      );
+      return;
+    }
+    if (observation.candidateCode != _candidateCode) {
+      _candidateCode = observation.candidateCode;
+      notifyListeners();
+    }
+  }
+
+  /// 扫到面单就直接开始工作，并把该单号作为第一段录像的单号。
+  Future<void> _startWorkFromIdleScan(String code, DateTime now) async {
+    if (_disposed || isWorking) return;
+    unawaited(
+      _runtimeLog.log(
+        kind: 'idle_scan_start_work',
+        extra: <String, Object?>{'code': code},
+      ),
+    );
+    await startWork();
+    if (_disposed) return;
+    if (!isWorking) {
+      // 自动开始失败（例如空间不足）时恢复待机扫码，操作员可以直接重扫。
+      await _syncWorkScanForCamera();
+      return;
+    }
+    // 开始工作会重置跟踪器；补回锁定，避免同一张面单被立刻当成第二段。
+    _stabilityTracker.lockConfirmed(code);
+    await _handleConfirmedBarcode(code, now);
   }
 
   Future<void> _handleConfirmedBarcode(String code, DateTime now) async {
@@ -289,7 +490,6 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
         _setActiveOrderInfo(OrderInfo(trackingNumber: code), announce: false);
         final Future<OrderInfo?> orderLookup = _orderInfoReceiver.lookup(code);
         await _startRecording(code);
-        _recordingConfirmedAt = now;
         final int t2 = DateTime.now().millisecondsSinceEpoch;
         OrderInfo? orderInfo;
         try {
@@ -328,13 +528,47 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
       } on Object catch (error) {
         // broad-catch: Start failures are converted to visible error state and
         // a fixed offline speech incident below.
-        _timeline.reset();
-        _errorMessage = '无法开始录像，请重新对准面单\n$error';
-        _setPhase(PackingSessionPhase.waitingForBarcode);
-        _speechService.enqueue(
-          SpeechPrompt.recordingFailed,
-          incidentKey: SpeechPrompt.recordingFailed.name,
+        unawaited(
+          _runtimeLog.log(
+            kind: 'recording_start_failed',
+            extra: <String, Object?>{
+              'code': code,
+              'error': '$error',
+              'recording': isRecording,
+              'working': isWorking,
+              'busy': isBusy,
+              'cameraReady': isCameraReady,
+              'capabilityMode': _capabilityMode.wireValue,
+              'microphoneBusy': MicrophoneBusyPolicy.matches(error),
+            },
+          ),
         );
+        _timeline.reset();
+        _setPhase(PackingSessionPhase.waitingForBarcode);
+        if (MicrophoneBusyPolicy.matches(error)) {
+          // 麦克风被通话/其他应用占用时，直接告诉操作员原因和动作，
+          // 不要只说一句「录制失败」。
+          _errorMessage = MicrophoneBusyPolicy.notice;
+          _speechService.enqueue(
+            SpeechPrompt.microphoneBusy,
+            incidentKey: SpeechPrompt.microphoneBusy.name,
+          );
+        } else {
+          final String text = '$error';
+          final bool cameraTornDown =
+              text.contains('摄像头已经关闭') || text.contains('摄像头尚未准备完成');
+          if (cameraTornDown) {
+            // 切后台/锁屏会把原生摄像头拆掉，这种"开始失败"不是软件出错，
+            // 不能播报「录制失败」，否则用户会以为软件有问题。
+            _errorMessage = '录像已终止：应用切到后台或锁屏\n请保持屏幕常亮后重新开始';
+          } else {
+            _errorMessage = '无法开始录制，请重新对准面单\n$error';
+            _speechService.enqueue(
+              SpeechPrompt.recordingFailed,
+              incidentKey: SpeechPrompt.recordingFailed.name,
+            );
+          }
+        }
       } finally {
         _handlingBarcode = false;
       }
@@ -346,9 +580,6 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
       scannedCode: code,
     );
     switch (action) {
-      case BarcodeWorkAction.bindCurrentVideo:
-        _bindCurrentCode(code, now);
-        return;
       case BarcodeWorkAction.ignore:
         _candidateCode = '';
         if (_workMode == WorkMode.sameCodeStop &&
@@ -370,6 +601,10 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
         _showCameraNotice('已停止录像，可扫描下一张');
         _handlingBarcode = true;
         try {
+          final BarcodeMarker? completed = _timeline.completePackageIdentity(
+            code,
+          );
+          if (completed != null) _showMarkerFeedback(completed);
           await _saveCurrentVideoAndWait();
         } finally {
           _handlingBarcode = false;
@@ -438,64 +673,6 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
     }
   }
 
-  Future<OrderInfo?> _lookupOrderInfoForSplit(String code) async {
-    try {
-      return await _orderInfoReceiver.lookup(code);
-    } on Object catch (error) {
-      unawaited(
-        _runtimeLog.log(
-          kind: 'barcode_order_lookup_failed',
-          extra: <String, Object?>{'error': '$error'},
-        ),
-      );
-      return null;
-    }
-  }
-
-  bool _isCurrentSegmentCode(String code) =>
-      _timeline.currentCode.trim().toUpperCase() == code.trim().toUpperCase();
-
-  /// 手机版指令码执行：清除输入、开闪光灯、切发货/切退货、开始/停止工作。
-  Future<void> _handleMobileBarcodeCommand(MobileBarcodeCommand command) async {
-    switch (command) {
-      case MobileBarcodeCommand.clearInput:
-        _candidateCode = '';
-        _showCameraNotice('扫码框已清除');
-        break;
-      case MobileBarcodeCommand.openFlash:
-        await toggleTorch();
-        break;
-      case MobileBarcodeCommand.switchShipping:
-        if (_operationMode != RecordingOperationMode.shipping) {
-          _operationMode = RecordingOperationMode.shipping;
-          if (!_disposed) {
-            notifyListeners();
-          }
-          _speechService.enqueue(SpeechPrompt.shippingMode);
-          _runInBackground(_repository.saveOperationMode(_operationMode));
-        }
-        break;
-      case MobileBarcodeCommand.switchReturn:
-        if (_operationMode != RecordingOperationMode.returnGoods) {
-          _operationMode = RecordingOperationMode.returnGoods;
-          if (!_disposed) {
-            notifyListeners();
-          }
-          _speechService.enqueue(SpeechPrompt.returnMode);
-          _runInBackground(_repository.saveOperationMode(_operationMode));
-        }
-        break;
-      case MobileBarcodeCommand.startWork:
-        await startWork();
-        break;
-      case MobileBarcodeCommand.stopWork:
-        if (isWorking) {
-          await stopWork();
-        }
-        break;
-    }
-  }
-
   /// 提交外部单号（手动输入或扫码枪），复用工作中的确认流程
   Future<bool> submitExternalTrackingNumber(
     String rawCode, {
@@ -537,6 +714,7 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
         lastShownAt: _lastRejectedBarcodeAt,
         // 摄像头提示需要节流，提交结果不能因重复回车被节流而放行。
         throttle: false,
+        allowQrCodes: _scanQrCodes,
       );
       if (rejected != null) {
         _showRejectedBarcodeNotice(rejected, now);
@@ -549,5 +727,66 @@ mixin _PackingSessionBarcodeCoordinator on _PackingSessionWatermarkCoordinator {
     }
     await _handleConfirmedBarcode(code, DateTime.now());
     return true;
+  }
+
+  Future<OrderInfo?> _lookupOrderInfoForSplit(String code) async {
+    try {
+      return await _orderInfoReceiver.lookup(code);
+    } on Object catch (error) {
+      unawaited(
+        _runtimeLog.log(
+          kind: 'barcode_order_lookup_failed',
+          extra: <String, Object?>{'error': '$error'},
+        ),
+      );
+      return null;
+    }
+  }
+
+  bool _isCurrentSegmentCode(String code) =>
+      _timeline.currentCode.trim().toUpperCase() == code.trim().toUpperCase();
+
+  /// 手机版指令码执行：清除输入、切发货/切退货、开始/停止工作。
+  Future<void> _handleMobileBarcodeCommand(
+    MobileBarcodeCommand command, {
+    bool waitForOperationMode = true,
+  }) async {
+    switch (command) {
+      case MobileBarcodeCommand.clearInput:
+        _candidateCode = '';
+        _showCameraNotice('扫码框已清除');
+        break;
+      case MobileBarcodeCommand.openFlash:
+        await toggleTorch();
+        break;
+      case MobileBarcodeCommand.switchShipping:
+        final Future<void> operationModeUpdate = setOperationMode(
+          RecordingOperationMode.shipping,
+        );
+        if (waitForOperationMode) {
+          await operationModeUpdate;
+        } else {
+          _runInBackground(operationModeUpdate);
+        }
+        break;
+      case MobileBarcodeCommand.switchReturn:
+        final Future<void> operationModeUpdate = setOperationMode(
+          RecordingOperationMode.returnGoods,
+        );
+        if (waitForOperationMode) {
+          await operationModeUpdate;
+        } else {
+          _runInBackground(operationModeUpdate);
+        }
+        break;
+      case MobileBarcodeCommand.startRecording:
+        await startRecording();
+        break;
+      case MobileBarcodeCommand.stopRecording:
+        if (isWorking) {
+          await stopWork();
+        }
+        break;
+    }
   }
 }

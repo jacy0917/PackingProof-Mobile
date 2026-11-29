@@ -5,6 +5,7 @@ import SQLite3
 import UIKit
 import XCTest
 @testable import Runner
+@testable import flutter_tts
 
 private final class FakeIosAudioSession: IosAudioSessionProtocol {
   enum Failure: Error {
@@ -21,6 +22,7 @@ private final class FakeIosAudioSession: IosAudioSessionProtocol {
   var isActive = false
   var failNextActivation = false
   var failNextDeactivation = false
+  var activationFailuresRemaining = 0
 
   func setCategory(
     _ category: AVAudioSession.Category,
@@ -35,6 +37,10 @@ private final class FakeIosAudioSession: IosAudioSessionProtocol {
     options: AVAudioSession.SetActiveOptions
   ) throws {
     activeCalls.append(active)
+    if active && activationFailuresRemaining > 0 {
+      activationFailuresRemaining -= 1
+      throw Failure.activation
+    }
     if active && failNextActivation {
       failNextActivation = false
       throw Failure.activation
@@ -84,6 +90,86 @@ private final class LockedTestCounter: @unchecked Sendable {
 }
 
 class RunnerTests: XCTestCase {
+
+  func testVisionFallbackIsNotSuppressedByQRCodeDuringWorkScan() throws {
+    // 面单二维码停在画面里时不能算「近期候选」，否则条形码的 Vision 兜底被压住。
+    XCTAssertFalse(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["qr"], pairingScan: false, workScan: true
+      )
+    )
+    XCTAssertTrue(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["code128"], pairingScan: false, workScan: true
+      )
+    )
+    XCTAssertTrue(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["qr", "code128"], pairingScan: false, workScan: true
+      )
+    )
+    XCTAssertFalse(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["dataMatrix", "ean13"], pairingScan: false, workScan: true
+      )
+    )
+    // 配对扫码认二维码，不认面单条形码。
+    XCTAssertTrue(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["qr"], pairingScan: true, workScan: false
+      )
+    )
+    XCTAssertFalse(
+      IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: ["code128"], pairingScan: true, workScan: false
+      )
+    )
+  }
+
+  func testWorkScanFormatsMatchDartAndDesktopContract() throws {
+    XCTAssertEqual(
+      IosBarcodeVisionFallbackPolicy.workScanFormats,
+      ["code128", "code39", "code93", "codabar"]
+    )
+  }
+
+  func testAudioSessionActivationRetriesBeforeReportingMicrophoneBusy() throws {
+    let session = FakeIosAudioSession()
+    session.activationFailuresRemaining = 1
+    let coordinator = IosSharedAudioSessionCoordinator(session: session)
+
+    try coordinator.acquire(.camera)
+
+    XCTAssertEqual(session.activeCalls, [true, true])
+    XCTAssertTrue(session.isActive)
+    XCTAssertEqual(coordinator.ownerCount(.camera), 1)
+  }
+
+  func testAudioSessionActivationFailureReportsMicrophoneBusyCode() {
+    let session = FakeIosAudioSession()
+    session.activationFailuresRemaining =
+      IosAudioSessionActivationPolicy.maximumAttempts
+    let coordinator = IosSharedAudioSessionCoordinator(session: session)
+
+    XCTAssertThrowsError(try coordinator.acquire(.camera)) { error in
+      let pigeon = error as? PigeonError
+      XCTAssertEqual(
+        pigeon?.code,
+        IosAudioSessionActivationPolicy.unavailableCode
+      )
+      XCTAssertEqual(
+        session.activeCalls.filter { $0 }.count,
+        IosAudioSessionActivationPolicy.maximumAttempts
+      )
+      let details = pigeon?.details as? [String: Any]
+      XCTAssertEqual(
+        details?["attempts"] as? Int,
+        IosAudioSessionActivationPolicy.maximumAttempts
+      )
+      XCTAssertNotNil(details?["otherAudioPlaying"])
+    }
+    XCTAssertEqual(coordinator.ownerCount(.camera), 0)
+  }
 
   func testEndingMaxVolumeKeepsRunningCameraAudioSessionActive() throws {
     let session = FakeIosAudioSession()
@@ -137,7 +223,9 @@ class RunnerTests: XCTestCase {
 
   func testAudioSessionActivationFailureIsNotReportedAsSuccess() {
     let session = FakeIosAudioSession()
-    session.failNextActivation = true
+    // 单次失败会被重试兜底，这里模拟持续失败：必须如实报错，不能算成功。
+    session.activationFailuresRemaining =
+      IosAudioSessionActivationPolicy.maximumAttempts
     let coordinator = IosSharedAudioSessionCoordinator(session: session)
     let maxVolume = IosAlertAudioSessionHostApi(
       audioSessionCoordinator: coordinator
@@ -431,17 +519,31 @@ class RunnerTests: XCTestCase {
     wait(for: [firstCancelled], timeout: 1)
   }
 
-  func testIosCameraCapabilityPolicyAcceptsOnlyFixedPipelineInitialization() {
-    XCTAssertNoThrow(
-      try IosCameraCapabilityPolicy.validateInitializationMode("unverified")
+  func testIosCameraCapabilityPolicyParsesAllWorkModes() throws {
+    XCTAssertEqual(
+      try IosCameraCapabilityPolicy.mode(named: "unverified"),
+      .full
     )
-    XCTAssertNoThrow(
-      try IosCameraCapabilityPolicy.validateInitializationMode("full")
+    XCTAssertEqual(
+      try IosCameraCapabilityPolicy.mode(named: "full"),
+      .full
+    )
+    XCTAssertEqual(
+      try IosCameraCapabilityPolicy.mode(named: "encoder_analysis"),
+      .encoderAnalysis
+    )
+    XCTAssertEqual(
+      try IosCameraCapabilityPolicy.mode(named: "alternating"),
+      .alternating
+    )
+    XCTAssertEqual(
+      try IosCameraCapabilityPolicy.mode(named: ""),
+      .full
     )
 
-    for mode in ["encoder_analysis", "alternating", "unknown"] {
+    for mode in ["unknown", "two_way"] {
       XCTAssertThrowsError(
-        try IosCameraCapabilityPolicy.validateInitializationMode(mode)
+        try IosCameraCapabilityPolicy.mode(named: mode)
       ) { error in
         XCTAssertEqual(
           (error as? PigeonError)?.code,
@@ -449,6 +551,58 @@ class RunnerTests: XCTestCase {
         )
       }
     }
+  }
+
+  func testIosCameraCapabilityPolicyGatesPreviewAndWorkScan() {
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.shouldPublishPreview(
+        mode: .encoderAnalysis,
+        recordingActive: false
+      )
+    )
+    XCTAssertFalse(
+      IosCameraCapabilityPolicy.shouldPublishPreview(
+        mode: .encoderAnalysis,
+        recordingActive: true
+      )
+    )
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.shouldPublishPreview(
+        mode: .full,
+        recordingActive: true
+      )
+    )
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.shouldPublishPreview(
+        mode: .alternating,
+        recordingActive: true
+      )
+    )
+
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: .alternating,
+        recordingActive: false
+      )
+    )
+    XCTAssertFalse(
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: .alternating,
+        recordingActive: true
+      )
+    )
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: .full,
+        recordingActive: true
+      )
+    )
+    XCTAssertTrue(
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: .encoderAnalysis,
+        recordingActive: true
+      )
+    )
   }
 
   func testIosCameraStartRetryPolicyIsBounded() {
@@ -475,18 +629,26 @@ class RunnerTests: XCTestCase {
     )
   }
 
-  func testIosCameraCapabilityOperationsFailWithTypedErrors() {
+  func testIosCameraFirstStartUsesOneCompleteSessionConfiguration() {
+    let firstStart = IosCameraSessionSetupPlan.make(sessionConfigured: false)
+    XCTAssertTrue(firstStart.configuresFullSession)
+    XCTAssertFalse(firstStart.appliesIncrementalSettings)
+
+    let restored = IosCameraSessionSetupPlan.make(sessionConfigured: true)
+    XCTAssertFalse(restored.configuresFullSession)
+    XCTAssertTrue(restored.appliesIncrementalSettings)
+  }
+
+  func testIosCameraCapabilityProbeAndInvalidModeFailWithTypedErrors() {
     let probeError = IosCameraCapabilityPolicy.probeUnsupportedError(
       sequence: "full"
     )
     XCTAssertEqual(probeError.code, "camera_capability_probe_unsupported")
 
-    for mode in ["full", "encoder_analysis", "alternating", "unknown"] {
-      XCTAssertEqual(
-        IosCameraCapabilityPolicy.modeSwitchUnsupportedError(mode: mode).code,
-        "camera_capability_mode_unsupported"
-      )
-    }
+    XCTAssertEqual(
+      IosCameraCapabilityPolicy.unsupportedModeError("unknown").code,
+      "camera_capability_mode_unsupported"
+    )
   }
 
   func testIosBarcodeVisionFallbackPolicyWaitsForMetadataAndThrottles() {
@@ -811,6 +973,19 @@ class RunnerTests: XCTestCase {
       "2026/01/01 12:00:02\nTRACK-001"
     )
     XCTAssertEqual(timeline.keyframeSeconds(duration: 2.5), [0, 1, 2, 2.5])
+  }
+
+  func testLiveWatermarkSkipBudgetCapsDroppedFramesWithinOneSecond() {
+    // 丢帧预算按 30fps 一秒取整：计划持续迟到时必须尽早升级为无水印继续录，
+    // 不能一直丢帧，否则整段录像会没有视频帧。
+    XCTAssertEqual(IosLiveWatermarkSkipBudget.maximumSkippedFramesPerSegment, 30)
+    var budget = IosLiveWatermarkSkipBudget()
+    for _ in 1..<IosLiveWatermarkSkipBudget.maximumSkippedFramesPerSegment {
+      XCTAssertFalse(budget.recordSkippedFrame())
+    }
+    XCTAssertTrue(budget.recordSkippedFrame())
+    budget.reset()
+    XCTAssertFalse(budget.recordSkippedFrame())
   }
 
   func testWatermarkFontSizeScales4KFrom1080pReference() {
@@ -1492,7 +1667,7 @@ class RunnerTests: XCTestCase {
       cleanupCount += page.count
       afterId = page.last?["id"] as? String
     } while page.count == 100
-    XCTAssertEqual(cleanupCount, 5_000)
+    XCTAssertEqual(cleanupCount, 7_500)
 
     var createdAt: String?
     afterId = nil
@@ -1522,7 +1697,7 @@ class RunnerTests: XCTestCase {
       """
       SELECT * FROM backup_jobs
       WHERE local_deleted_at IS NULL
-        AND state NOT IN ('pending', 'uploading')
+        AND state != 'uploading'
         AND id > 'cursor'
         AND NOT EXISTS (
           SELECT 1 FROM backup_cleanup_intents i
@@ -1539,7 +1714,7 @@ class RunnerTests: XCTestCase {
       databaseURL: fixture.databaseURL
     )
     let details = plan.joined(separator: "\n")
-    XCTAssertTrue(details.contains("idx_backup_jobs_cleanup_scan"), details)
+    XCTAssertTrue(details.contains("idx_backup_jobs_retention_cleanup_scan"), details)
     XCTAssertTrue(details.contains("idx_backup_cleanup_intents_active_job"), details)
     XCTAssertTrue(details.contains("idx_backup_cleanup_intents_active_path"), details)
     XCTAssertFalse(details.contains("USE TEMP B-TREE"), details)
@@ -1987,7 +2162,8 @@ class RunnerTests: XCTestCase {
       if case .failure(let error) = result { XCTFail(error.localizedDescription) }
       policyUpdated.fulfill()
     }
-    await fulfillment(of: [policyUpdated], timeout: 0.5)
+    // 同样是等待真实回调，沿用 5 秒上限避免满负载下偶发超时。
+    await fulfillment(of: [policyUpdated], timeout: 5)
     proofMayContinue.signal()
     try await cleanup.value
     await fulfillment(of: [restartedCleanupFinished], timeout: 3)
@@ -2320,7 +2496,7 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(countQueue.sync { summaryCount }, countAfterCleanup)
   }
 
-  func testRetentionCleanupKeepsVerifiedFileWhenRemoteIsUnreachable()
+  func testRetentionCleanupUsesPersistedUploadReceiptWithoutNetwork()
     async throws
   {
     let fixture = try makeRetentionCleanupFixture(id: "remote-unreachable")
@@ -2333,21 +2509,15 @@ class RunnerTests: XCTestCase {
 
     try await fixture.api.performCleanup()
 
-    XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.file.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
     let updated = try XCTUnwrap(fixture.store.readJob(id: "remote-unreachable"))
-    XCTAssertEqual(updated["waitingCleanup"] as? Bool, true)
-    XCTAssertNil(updated["localDeletedAt"])
-    XCTAssertEqual(
-      updated["errorMessage"] as? String,
-      "暂时无法向电脑确认备份，已保留本地录像"
-    )
+    XCTAssertNotNil(updated["localDeletedAt"])
   }
 
   func testStorageReclaimKeepsLegacyJobWithoutContentSha256() async throws {
     let fixture = try makeRetentionCleanupFixture(
       id: "storage-reclaim-missing-sha",
-      availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "unexpected-receipt" }
+      availableStorageBytesOverride: { 0 }
     )
     defer { removeRetentionCleanupFixture(fixture) }
     var job = makeVerifiedStorageReclaimJob(fixture.job)
@@ -2398,7 +2568,6 @@ class RunnerTests: XCTestCase {
     let fixture = try makeRetentionCleanupFixture(
       id: "storage-reclaim-error-change",
       availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "unexpected-receipt" },
       onSnapshot: { _ in emitted.fulfill() }
     )
     defer { removeRetentionCleanupFixture(fixture) }
@@ -2414,8 +2583,7 @@ class RunnerTests: XCTestCase {
   func testStorageReclaimKeepsFileWhenContentSha256Mismatches() async throws {
     let fixture = try makeRetentionCleanupFixture(
       id: "storage-reclaim-sha-mismatch",
-      availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "unexpected-receipt" }
+      availableStorageBytesOverride: { 0 }
     )
     defer { removeRetentionCleanupFixture(fixture) }
     var job = makeVerifiedStorageReclaimJob(fixture.job)
@@ -2437,8 +2605,7 @@ class RunnerTests: XCTestCase {
   func testStorageReclaimKeepsMixedSessionJob() async throws {
     let fixture = try makeRetentionCleanupFixture(
       id: "storage-reclaim-mixed-sessions",
-      availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "unexpected-receipt" }
+      availableStorageBytesOverride: { 0 }
     )
     defer { removeRetentionCleanupFixture(fixture) }
     var job = makeVerifiedStorageReclaimJob(fixture.job)
@@ -2454,34 +2621,10 @@ class RunnerTests: XCTestCase {
     )
   }
 
-  func testStorageReclaimKeepsFileWhenRemoteEvidenceIsInvalid() async throws {
-    let fixture = try makeRetentionCleanupFixture(
-      id: "storage-reclaim-invalid-evidence",
-      availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in nil }
-    )
-    defer { removeRetentionCleanupFixture(fixture) }
-    var job = makeVerifiedStorageReclaimJob(fixture.job)
-    job["verificationReceipt"] = "forged-receipt"
-    try fixture.store.upsert(job)
-
-    let result = try await awaitStorageReclaim(fixture.api)
-
-    XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.file.path))
-    XCTAssertEqual(result["deletedCount"] as? Int, 0)
-    let updated = try XCTUnwrap(fixture.store.readJob(id: "storage-reclaim-invalid-evidence"))
-    XCTAssertNil(updated["localDeletedAt"])
-    XCTAssertEqual(
-      updated["errorMessage"] as? String,
-      "暂时无法向电脑确认备份，已保留本地录像"
-    )
-  }
-
-  func testStorageReclaimDeletesOnlyAfterFreshRemoteAttestation() async throws {
+  func testStorageReclaimUsesPersistedUploadReceipt() async throws {
     let fixture = try makeRetentionCleanupFixture(
       id: "storage-reclaim-confirmed",
-      availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "fresh-signed-receipt" }
+      availableStorageBytesOverride: { 0 }
     )
     defer { removeRetentionCleanupFixture(fixture) }
     try fixture.store.upsert(makeVerifiedStorageReclaimJob(fixture.job))
@@ -2492,7 +2635,164 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(result["deletedCount"] as? Int, 1)
     let updated = try XCTUnwrap(fixture.store.readJob(id: "storage-reclaim-confirmed"))
     XCTAssertNotNil(updated["localDeletedAt"])
-    XCTAssertEqual(updated["verificationReceipt"] as? String, "fresh-signed-receipt")
+    XCTAssertEqual(updated["verificationReceipt"] as? String, "stored-signed-receipt")
+  }
+
+  func testStorageReclaimKeepsUsingOldUploadReceipt() async throws {
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-expired-confirmation",
+      availableStorageBytesOverride: { 0 }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let expiredAttestedAt = ISO8601DateFormatter().string(
+      from: Date().addingTimeInterval(-3_600)
+    )
+    var job = makeVerifiedStorageReclaimJob(fixture.job)
+    job["lastAttestedAt"] = expiredAttestedAt
+    try fixture.store.upsert(job)
+
+    let result = try await awaitStorageReclaim(fixture.api)
+
+    XCTAssertEqual(result["deletedCount"] as? Int, 1)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
+    let updated = try XCTUnwrap(
+      fixture.store.readJob(id: "storage-reclaim-expired-confirmation")
+    )
+    XCTAssertNotNil(updated["localDeletedAt"])
+    XCTAssertNotEqual(updated["verificationReceipt"] as? String, "")
+    XCTAssertEqual(updated["lastAttestedAt"] as? String, expiredAttestedAt)
+  }
+
+  func testStorageReclaimDoesNotNeedComputerForOldUploadMarkers() async throws {
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-unreachable",
+      availableStorageBytesOverride: { 0 }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let expiredAttestedAt = ISO8601DateFormatter().string(
+      from: Date().addingTimeInterval(-3_600)
+    )
+    var job = makeVerifiedStorageReclaimJob(fixture.job)
+    job["lastAttestedAt"] = expiredAttestedAt
+    try fixture.store.upsert(job)
+    let secondFile = try addVerifiedStorageReclaimJob(
+      fixture,
+      id: "storage-reclaim-unreachable-2",
+      lastAttestedAt: expiredAttestedAt
+    )
+
+    let result = try await awaitStorageReclaim(fixture.api)
+
+    XCTAssertEqual(result["deletedCount"] as? Int, 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: secondFile.path))
+  }
+
+  func testStorageReclaimKeepsUnbackedRecordingWhenPriorityPolicyDisabled()
+    async throws
+  {
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-unbacked-default",
+      availableStorageBytesOverride: { 0 }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let file = try addUnbackedStorageReclaimJob(
+      fixture, id: "storage-reclaim-unbacked-default"
+    )
+    fixture.defaults.set(
+      ["deleteUnbackedOnPressure": false],
+      forKey: "ios_backup_storage_policy"
+    )
+
+    let result = try await awaitStorageReclaim(fixture.api)
+
+    XCTAssertEqual(result["deletedCount"] as? Int, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let job = try XCTUnwrap(
+      fixture.store.readJob(id: "storage-reclaim-unbacked-default")
+    )
+    XCTAssertNil(job["localDeletedAt"])
+  }
+
+  func testStorageReclaimDeletesUnbackedRecordingWhenPriorityPolicyEnabled()
+    async throws
+  {
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-unbacked-priority",
+      availableStorageBytesOverride: { 0 }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let file = try addUnbackedStorageReclaimJob(
+      fixture, id: "storage-reclaim-unbacked-priority"
+    )
+    fixture.defaults.set(
+      ["deleteUnbackedOnPressure": true],
+      forKey: "ios_backup_storage_policy"
+    )
+
+    let result = try await awaitStorageReclaim(fixture.api)
+
+    XCTAssertEqual(result["deletedCount"] as? Int, 1)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    let job = try XCTUnwrap(
+      fixture.store.readJob(id: "storage-reclaim-unbacked-priority")
+    )
+    XCTAssertNotNil(job["localDeletedAt"])
+    XCTAssertEqual(job["cleanupReason"] as? String, "空间不足删除未备份录像")
+  }
+
+  func testStorageReclaimKeepsUploadingRecordingWhenPriorityPolicyEnabled()
+    async throws
+  {
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-uploading-priority",
+      availableStorageBytesOverride: { 0 }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let file = try addUnbackedStorageReclaimJob(
+      fixture, id: "storage-reclaim-uploading-priority", state: "uploading"
+    )
+    fixture.defaults.set(
+      ["deleteUnbackedOnPressure": true],
+      forKey: "ios_backup_storage_policy"
+    )
+
+    let result = try await awaitStorageReclaim(fixture.api)
+
+    XCTAssertEqual(result["deletedCount"] as? Int, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+  }
+
+  func testStorageReclaimFollowsPolicyPushedFromDart() async throws {
+    let availableBytes: Int64 = 900 * 1024 * 1024
+    let fixture = try makeRetentionCleanupFixture(
+      id: "storage-reclaim-pushed-policy",
+      availableStorageBytesOverride: { availableBytes }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+
+    // 未下发策略时使用兜底阈值（1GB），900MB 判为空间不足。
+    let fallbackResult = try await awaitStorageReclaim(fixture.api)
+    XCTAssertEqual(fallbackResult["insufficient"] as? Bool, true)
+    XCTAssertEqual(fallbackResult["warning"] as? Bool, true)
+
+    _ = try await withCheckedThrowingContinuation { continuation in
+      fixture.api.initialize(
+        request: [
+          "autoEnabled": false,
+          "storageMinimumBytes": 512 * 1024 * 1024,
+          "storageWarningBytes": 512 * 1024 * 1024 + 1,
+          "storageTargetBytes": 512 * 1024 * 1024 + 1,
+        ]
+      ) { result in
+        continuation.resume(with: result)
+      }
+    }
+
+    // 阈值改由下发值决定后，同一剩余空间不再算不足。
+    let pushedResult = try await awaitStorageReclaim(fixture.api)
+    XCTAssertEqual(pushedResult["insufficient"] as? Bool, false)
+    XCTAssertEqual(pushedResult["warning"] as? Bool, false)
   }
 
   func testStorageReclaimReconcilesDeletionCommittedBeforeJobTransaction()
@@ -2800,7 +3100,6 @@ class RunnerTests: XCTestCase {
     fixture = try makeRetentionCleanupFixture(
       id: "storage-retry-before-claim",
       availableStorageBytesOverride: { 0 },
-      storageAttestationOverride: { _, _, _ in "fresh-signed-receipt" },
       beforeCleanupIntentClaimForTesting: { job in
         _ = try? fixture.store.updateJob(id: job["id"] as? String ?? "") { current in
           current["generation"] = "storage-retry-generation"
@@ -2875,6 +3174,46 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(counts.started, 1_000)
     XCTAssertEqual(counts.active, 0)
     XCTAssertEqual(counts.maximumActive, 1)
+  }
+
+  func testStorageReclaimBypassesRunningMaintenanceWhenCapacityIsSufficient()
+    async throws
+  {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    let hold = AsyncTestGate()
+    let cleanupStarted = expectation(description: "清理维护已占住协调器")
+    let reclaimCompleted = expectation(description: "空间充足时立即返回")
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      availableStorageBytesOverride: {
+        BackupStoragePolicy.fallback.minimumBytes
+      },
+      cleanupOperationOverride: {
+        cleanupStarted.fulfill()
+        await hold.wait()
+      }
+    )
+
+    api.triggerCleanupForTesting()
+    await fulfillment(of: [cleanupStarted], timeout: 2)
+    api.reclaimStorageIfNeeded { result in
+      switch result {
+      case .success(let values):
+        XCTAssertEqual(values["insufficient"] as? Bool, false)
+        XCTAssertEqual(values["deletedCount"] as? Int, 0)
+      case .failure(let error):
+        XCTFail(error.localizedDescription)
+      }
+      reclaimCompleted.fulfill()
+    }
+    await fulfillment(of: [reclaimCompleted], timeout: 0.5)
+    await hold.open()
   }
 
   func testCleanupTriggerWhileRunningSchedulesASecondInvocation() async throws {
@@ -2954,6 +3293,104 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(resumedCounts.started, 1)
   }
 
+  func testCleanupRunnerStaysIdleInBackgroundAndResumesOnForeground() async throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL, defaults: fixture.defaults
+    )
+    let tracker = AsyncMaintenanceTracker()
+    let resumed = expectation(description: "回到前台后补跑清理")
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      cleanupOperationOverride: {
+        _ = await tracker.begin()
+        await tracker.finish()
+        resumed.fulfill()
+      },
+      cleanupWorkPauseNanoseconds: 5_000_000,
+      cleanupSliceIntervalNanoseconds: 1_000_000,
+      hostForeground: false
+    )
+
+    for _ in 0..<1_000 { api.triggerCleanupForTesting() }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    let backgroundCounts = await tracker.counts()
+    XCTAssertEqual(backgroundCounts.started, 0)
+
+    api.onHostForeground()
+    await fulfillment(of: [resumed], timeout: 2)
+    let foregroundCounts = await tracker.counts()
+    XCTAssertEqual(foregroundCounts.started, 1)
+    XCTAssertEqual(foregroundCounts.maximumActive, 1)
+  }
+
+  func testRunningCleanupRunnerStopsAfterEnteringBackground() async throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL, defaults: fixture.defaults
+    )
+    let tracker = AsyncMaintenanceTracker()
+    let backgrounded = expectation(description: "清理进行中切到后台")
+    final class ApiBox: @unchecked Sendable { weak var api: IosBackupHostApi? }
+    let box = ApiBox()
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      cleanupOperationOverride: {
+        _ = await tracker.begin()
+        await tracker.finish()
+        // 持续请求下一片，若不按前台状态收敛 runner 就会一直轮询下去
+        box.api?.triggerCleanupForTesting()
+        if await tracker.counts().started == 1 {
+          box.api?.onHostBackground()
+          backgrounded.fulfill()
+        }
+      },
+      cleanupWorkPauseNanoseconds: 5_000_000,
+      cleanupSliceIntervalNanoseconds: 1_000_000
+    )
+    box.api = api
+
+    api.triggerCleanupForTesting()
+    await fulfillment(of: [backgrounded], timeout: 2)
+    try await Task.sleep(nanoseconds: 100_000_000)
+    let counts = await tracker.counts()
+    XCTAssertLessThanOrEqual(counts.started, 2)
+  }
+
+  func testRunningCleanupSliceIsCancelledAfterHostBackground() async throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL, defaults: fixture.defaults
+    )
+    let sliceStarted = expectation(description: "清理切片已开始")
+    let sliceCancelled = expectation(description: "切后台取消正在跑的清理切片")
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      cleanupOperationOverride: {
+        sliceStarted.fulfill()
+        do {
+          try await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+        } catch {
+          sliceCancelled.fulfill()
+          throw error
+        }
+      },
+      cleanupWorkPauseNanoseconds: 5_000_000,
+      cleanupSliceIntervalNanoseconds: 1_000_000
+    )
+
+    api.triggerCleanupForTesting()
+    await fulfillment(of: [sliceStarted], timeout: 5)
+    api.onHostBackground()
+    await fulfillment(of: [sliceCancelled], timeout: 5)
+  }
+
   func testUnconfiguredBackupSkipsTenThousandCleanupAndSummaryTriggers()
     async throws
   {
@@ -2962,6 +3399,10 @@ class RunnerTests: XCTestCase {
     let store = try IosBackupJobStore(
       databaseURL: fixture.databaseURL, defaults: fixture.defaults
     )
+    var futureJob = makeBackupJob(id: "unconfigured-future-recording")
+    futureJob["state"] = "paused"
+    futureJob["fileCreatedAt"] = ISO8601DateFormatter().string(from: Date())
+    try store.upsert(futureJob)
     let tracker = AsyncMaintenanceTracker()
     let api = makeBackupApi(
       defaults: fixture.defaults,
@@ -2992,6 +3433,37 @@ class RunnerTests: XCTestCase {
     let counts = await tracker.counts()
     XCTAssertEqual(counts.started, 0)
     api.drainSummaryQueueForTesting()
+  }
+
+  func testUnconfiguredBackupStillCleansExpiredUnbackedRecording() async throws {
+    let cleaned = expectation(description: "未配置电脑时仍按保留期清理未备份录像")
+    let fixture = try makeRetentionCleanupFixture(
+      id: "cleanup-unconfigured-unbacked",
+      cleanupConfigured: false,
+      onSnapshot: { summary in
+        if summary.localDeletedCount > 0 { cleaned.fulfill() }
+      }
+    )
+    defer { removeRetentionCleanupFixture(fixture) }
+    let file = try addUnbackedStorageReclaimJob(
+      fixture,
+      id: "cleanup-unconfigured-unbacked",
+      state: "pending",
+      fileCreatedAt: "2020-01-01T00:00:00Z"
+    )
+
+    _ = try await awaitInitializeResult(
+      fixture.api,
+      unbackedRetentionDays: 30
+    )
+    await fulfillment(of: [cleaned], timeout: 5)
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    let job = try XCTUnwrap(
+      fixture.store.readJob(id: "cleanup-unconfigured-unbacked")
+    )
+    XCTAssertNotNil(job["localDeletedAt"])
+    XCTAssertEqual(job["cleanupReason"] as? String, "未备份录像保留策略清理")
   }
 
   func testTenThousandCleanupTriggersDuringRecordingSharePausedRunner()
@@ -3529,7 +4001,11 @@ class RunnerTests: XCTestCase {
     )
 
     try await awaitVoidResult { completion in
-      fixture.api.requeueJob(jobId: "generation-lifecycle", completion: completion)
+      fixture.api.requeueJob(
+        jobId: "generation-lifecycle",
+        manual: false,
+        completion: completion
+      )
     }
     let requeued = try XCTUnwrap(fixture.store.readJob(id: "generation-lifecycle"))
     let requeuedGeneration = try XCTUnwrap(requeued["generation"] as? String)
@@ -3597,7 +4073,9 @@ class RunnerTests: XCTestCase {
       fixture.api.enqueueJob(request: request, completion: completion)
     }
 
-    await fulfillment(of: [emitted], timeout: 0.5)
+    // 等的是真实快照回调，不是“不应发生”的反向期望：满负载跑全量套件时
+    // 0.5 秒会偶发超时，期望一旦满足就立即返回，放宽超时不会拖慢用例。
+    await fulfillment(of: [emitted], timeout: 5)
     let current = try XCTUnwrap(fixture.store.readJob(id: "retention-registration"))
     XCTAssertEqual(current["state"] as? String, "pending")
   }
@@ -4039,6 +4517,45 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(try store.readJob(id: id)?["state"] as? String, "completed")
   }
 
+  func testManualUploadRunsWhileAutoBackupPaused() async throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    // 自动备份关着：手动上传仍然要把这一条传出去。
+    fixture.defaults.set(false, forKey: "ios_backup_auto_enabled")
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    let id = "manual-upload"
+    try store.upsert(makeBackupJob(id: id))
+    let started = expectation(description: "手动上传开始")
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      uploadOperationOverride: { job, identity in
+        _ = try? store.updateJob(
+          id: job["id"] as? String ?? "",
+          expectedGeneration: identity.generation
+        ) { $0["state"] = "completed" }
+        started.fulfill()
+      }
+    )
+
+    // 没有手动请求时，暂停自动备份不会派发上传。
+    api.requestUploadDispatchForTesting()
+    try await Task.sleep(nanoseconds: 100_000_000)
+    XCTAssertEqual(api.uploadTaskCountsForTesting().dispatcher, 0)
+
+    try await awaitVoidResult { completion in
+      api.requeueJob(jobId: id, manual: true, completion: completion)
+    }
+    await fulfillment(of: [started], timeout: 5)
+    await api.waitForUploadDispatcherForTesting()
+
+    XCTAssertEqual(try store.readJob(id: id)?["state"] as? String, "completed")
+    XCTAssertFalse(fixture.defaults.bool(forKey: "ios_backup_auto_enabled"))
+  }
+
   func testUploadDispatcherStopsClaimingAfterHostBackground() async throws {
     let fixture = try makeBackupStoreFixture()
     defer { removeBackupStoreFixture(fixture) }
@@ -4091,6 +4608,212 @@ class RunnerTests: XCTestCase {
     )
   }
 
+  func testUploadDispatcherCancelsInFlightUploadAfterHostBackground()
+    async throws
+  {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    fixture.defaults.set(true, forKey: "ios_backup_auto_enabled")
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    try store.upsert(makeBackupJob(id: "in-flight-upload"))
+    let started = expectation(description: "上传已开始")
+    let cancelled = expectation(description: "切后台取消正在跑的上传")
+    let resumed = expectation(description: "回到前台继续上传")
+    let runCounter = LockedTestCounter()
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      uploadOperationOverride: { job, identity in
+        if runCounter.increment() == 1 {
+          started.fulfill()
+          do {
+            try await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+          } catch {
+            // broad-catch: 用例用睡眠模拟“传到一半被切后台”，被取消即上传已中止
+            cancelled.fulfill()
+            return
+          }
+          return
+        }
+        resumed.fulfill()
+        _ = try? store.updateJob(
+          id: job["id"] as? String ?? "",
+          expectedGeneration: identity.generation
+        ) { $0["state"] = "completed" }
+      }
+    )
+
+    api.requestUploadDispatchForTesting()
+    await fulfillment(of: [started], timeout: 5)
+    api.onHostBackground()
+    await fulfillment(of: [cancelled], timeout: 5)
+    await api.waitForUploadDispatcherForTesting()
+
+    // 后台取消不是失败：任务保留可续传状态，回到前台接着传。
+    let backgrounded = try XCTUnwrap(store.readJob(id: "in-flight-upload"))
+    XCTAssertEqual(backgrounded["state"] as? String, "uploading")
+    XCTAssertNil(backgrounded["failureKind"] as? String)
+
+    api.onHostForeground()
+    await fulfillment(of: [resumed], timeout: 5)
+    await api.waitForUploadDispatcherForTesting()
+    XCTAssertEqual(
+      try store.readJob(id: "in-flight-upload")?["state"] as? String,
+      "completed"
+    )
+  }
+
+  func testBackgroundUploadCancellationKeepsJobResumable() throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    try store.upsert(makeBackupJob(id: "background-cancel"))
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      hostForeground: false
+    )
+
+    XCTAssertEqual(
+      api.handleUploadFailure(
+        jobId: "background-cancel",
+        expectedGeneration: "generation-background-cancel",
+        error: CancellationError()
+      ),
+      .backgroundInterrupted
+    )
+    let current = try XCTUnwrap(store.readJob(id: "background-cancel"))
+    XCTAssertEqual(current["state"] as? String, "pending")
+    XCTAssertNil(current["failureKind"] as? String)
+    XCTAssertNil(current["errorMessage"] as? String)
+  }
+
+  func testForegroundUploadCancellationStillPersistsFailure() throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    try store.upsert(makeBackupJob(id: "foreground-cancel"))
+    let api = makeBackupApi(defaults: fixture.defaults, store: store)
+
+    XCTAssertEqual(
+      api.handleUploadFailure(
+        jobId: "foreground-cancel",
+        expectedGeneration: "generation-foreground-cancel",
+        error: CancellationError()
+      ),
+      .persisted
+    )
+    let current = try XCTUnwrap(store.readJob(id: "foreground-cancel"))
+    XCTAssertEqual(current["state"] as? String, "paused")
+    XCTAssertEqual(current["failureKind"] as? String, "offline_or_timeout")
+  }
+
+  func testTerminationStopsSummaryEmissions() async throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    let snapshots = LockedTestCounter()
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      onSnapshot: { _ in _ = snapshots.increment() }
+    )
+
+    api.emitProgressSummaryForTesting()
+    api.drainSummaryQueueForTesting()
+    XCTAssertEqual(snapshots.value, 1)
+
+    // 引擎销毁后再往通道发消息会撞上 sendOnChannel 的断言，终止后必须静默。
+    api.prepareForTermination()
+    api.emitProgressSummaryForTesting()
+    api.emitProgressSummaryForTesting()
+    api.drainSummaryQueueForTesting()
+    XCTAssertEqual(snapshots.value, 1)
+  }
+
+  func testBackgroundNetworkFailureStillPersistsFailure() throws {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    try store.upsert(makeBackupJob(id: "background-network-failure"))
+    let api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      hostForeground: false
+    )
+
+    XCTAssertEqual(
+      api.handleUploadFailure(
+        jobId: "background-network-failure",
+        expectedGeneration: "generation-background-network-failure",
+        error: URLError(.cannotConnectToHost)
+      ),
+      .persisted
+    )
+    XCTAssertEqual(
+      try store.readJob(id: "background-network-failure")?["state"] as? String,
+      "paused"
+    )
+  }
+
+  func testUploadDispatcherDoesNotLoseForegroundWakeupWhileStopping()
+    async throws
+  {
+    let fixture = try makeBackupStoreFixture()
+    defer { removeBackupStoreFixture(fixture) }
+    fixture.defaults.set(true, forKey: "ios_backup_auto_enabled")
+    let store = try IosBackupJobStore(
+      databaseURL: fixture.databaseURL,
+      defaults: fixture.defaults
+    )
+    try store.upsert(makeBackupJob(id: "foreground-race"))
+    let uploaded = expectation(description: "退出竞态后重新调度上传")
+    var api: IosBackupHostApi!
+    var restoredForeground = false
+    api = makeBackupApi(
+      defaults: fixture.defaults,
+      store: store,
+      uploadOperationOverride: { job, identity in
+        _ = try? store.updateJob(
+          id: job["id"] as? String ?? "",
+          expectedGeneration: identity.generation
+        ) { $0["state"] = "completed" }
+        uploaded.fulfill()
+      },
+      hostForeground: false,
+      beforeUploadDispatcherFinalizationForTesting: {
+        guard !restoredForeground else { return }
+        restoredForeground = true
+        api.onHostForeground()
+      }
+    )
+
+    api.finishUploadDispatcherForTesting()
+    await fulfillment(of: [uploaded], timeout: 5)
+    await api.waitForUploadDispatcherForTesting()
+
+    XCTAssertEqual(
+      try store.readJob(id: "foreground-race")?["state"] as? String,
+      "completed"
+    )
+    XCTAssertEqual(api.uploadTaskCountsForTesting().dispatcher, 0)
+  }
+
   func testUploadDispatcherCancelsAndRunsReplacementGeneration() async throws {
     let fixture = try makeBackupStoreFixture()
     defer { removeBackupStoreFixture(fixture) }
@@ -4123,7 +4846,7 @@ class RunnerTests: XCTestCase {
 
     api.requestUploadDispatchForTesting()
     await fulfillment(of: [originalStarted], timeout: 5)
-    try await awaitVoidResult { api.requeueJob(jobId: id, completion: $0) }
+    try await awaitVoidResult { api.requeueJob(jobId: id, manual: false, completion: $0) }
     await fulfillment(of: [replacementCompleted], timeout: 5)
     await api.waitForUploadDispatcherForTesting()
 
@@ -4426,6 +5149,38 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(first, second)
   }
 
+  func testBackupFailureKindMatchesSharedClassificationTable() {
+    let shared: [(Int, String, String)] = [
+      (401, "", "credential_invalid"),
+      (400, "device_token_invalid", "credential_invalid"),
+      (404, "", "incompatible_version"),
+      (400, "backup_protocol_upgrade_required", "incompatible_version"),
+      (400, "invalid_request", "incompatible_version"),
+      (426, "", "incompatible_version"),
+      (408, "", "offline_or_timeout"),
+      (409, "", "temporary_service"),
+      (400, "offset_mismatch", "temporary_service"),
+      (400, "mobile_backup_failed", "temporary_service"),
+      (425, "", "temporary_service"),
+      (429, "", "temporary_service"),
+      (422, "", "verification_failed"),
+      (503, "", "temporary_service"),
+      (503, "storage_unavailable", "storage_unavailable"),
+      (404, "upload_not_found", "upload_expired"),
+    ]
+
+    for (statusCode, errorCode, expected) in shared {
+      XCTAssertEqual(
+        IosBackupHostApi.backupFailureKind(
+          statusCode: statusCode,
+          errorCode: errorCode
+        ),
+        expected,
+        "\(statusCode)/\(errorCode) 的分类与共享判定表不一致"
+      )
+    }
+  }
+
   private func backupStoreQueryPlan(
     _ sql: String, databaseURL: URL
   ) throws -> [String] {
@@ -4465,6 +5220,7 @@ class RunnerTests: XCTestCase {
   private func makeBackupApi(
     defaults: UserDefaults,
     store: IosBackupJobStore,
+    availableStorageBytesOverride: (() -> Int64)? = nil,
     uploadFailureUpdateOverride: ((String, String) throws -> Bool)? = nil,
     uploadPersistenceFailureReporter:
       ((String, String, Error) -> Void)? = nil,
@@ -4479,15 +5235,17 @@ class RunnerTests: XCTestCase {
     cleanupWorkPauseNanoseconds: UInt64? = nil,
     cleanupSliceIntervalNanoseconds: UInt64? = nil,
     hostForeground: Bool = true,
+    beforeUploadDispatcherFinalizationForTesting: (() -> Void)? = nil,
     afterCleanupRunnerDecisionForTesting: (() -> Void)? = nil,
     beforeCleanupRetrySleepForTesting: ((Int, UInt64) -> Void)? = nil,
     beforeCleanupCandidateForTesting: (([String: Any]) -> Void)? = nil,
     recordingsRoot: URL? = nil,
     beforeCleanupIntentClaimForTesting: (([String: Any]) -> Void)? = nil,
-    afterCleanupCommitForTesting: ((IosBackupCleanupIntent) throws -> Void)? = nil
+    afterCleanupCommitForTesting: ((IosBackupCleanupIntent) throws -> Void)? = nil,
+    onSnapshot: ((BackupSummaryDto) -> Void)? = nil
   ) -> IosBackupHostApi {
     IosBackupHostApi(
-      eventApi: FakeBackupNativeEventApi(),
+      eventApi: FakeBackupNativeEventApi(onSnapshot: onSnapshot),
       defaults: defaults,
       credentialStore: IosBackupCredentialStore(
         defaults: defaults,
@@ -4497,6 +5255,7 @@ class RunnerTests: XCTestCase {
       ),
       jobStore: .success(store),
       recordingsRoot: recordingsRoot ?? FileManager.default.temporaryDirectory,
+      availableStorageBytesOverride: availableStorageBytesOverride,
       uploadFailureUpdateOverride: uploadFailureUpdateOverride,
       uploadPersistenceFailureReporter: uploadPersistenceFailureReporter,
       uploadOperationOverride: uploadOperationOverride,
@@ -4510,6 +5269,8 @@ class RunnerTests: XCTestCase {
       cleanupWorkPauseNanoseconds: cleanupWorkPauseNanoseconds,
       cleanupSliceIntervalNanoseconds: cleanupSliceIntervalNanoseconds,
       hostForeground: hostForeground,
+      beforeUploadDispatcherFinalizationForTesting:
+        beforeUploadDispatcherFinalizationForTesting,
       afterCleanupRunnerDecisionForTesting:
         afterCleanupRunnerDecisionForTesting,
       beforeCleanupRetrySleepForTesting: beforeCleanupRetrySleepForTesting,
@@ -4527,9 +5288,8 @@ class RunnerTests: XCTestCase {
   private func makeRetentionCleanupFixture(
     id: String,
     autoEnabled: Bool = false,
+    cleanupConfigured: Bool = true,
     availableStorageBytesOverride: (() -> Int64)? = nil,
-    storageAttestationOverride:
-      (([String: Any], String, Int64) async -> String?)? = nil,
     onSnapshot: ((BackupSummaryDto) -> Void)? = nil,
     beforeCleanupFileProofForTesting: (([String: Any]) -> Void)? = nil,
     beforeCleanupIntentClaimForTesting: (([String: Any]) -> Void)? = nil,
@@ -4553,6 +5313,11 @@ class RunnerTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     defaults.removePersistentDomain(forName: suiteName)
     defaults.set(autoEnabled, forKey: "ios_backup_auto_enabled")
+    // 空间回收用例固定为「优先保留录像」；「优先继续录制」由各自用例显式覆盖。
+    defaults.set(
+      ["deleteUnbackedOnPressure": false],
+      forKey: "ios_backup_storage_policy"
+    )
     let store = try IosBackupJobStore(
       databaseURL: root.appendingPathComponent("lan_backup.db"), defaults: defaults
     )
@@ -4569,8 +5334,7 @@ class RunnerTests: XCTestCase {
       jobStore: .success(store),
       recordingsRoot: recordings,
       availableStorageBytesOverride: availableStorageBytesOverride,
-      storageAttestationOverride: storageAttestationOverride,
-      cleanupConfigurationOverride: { true },
+      cleanupConfigurationOverride: { cleanupConfigured },
       beforeCleanupFileProofForTesting: beforeCleanupFileProofForTesting,
       beforeCleanupIntentClaimForTesting: beforeCleanupIntentClaimForTesting,
       beforeCleanupRenameForTesting: beforeCleanupRenameForTesting,
@@ -4605,6 +5369,51 @@ class RunnerTests: XCTestCase {
     return job
   }
 
+  /// 追加一段已完成电脑校验的录像，用于验证一次空间回收里的多条候选行为。
+  private func addVerifiedStorageReclaimJob(
+    _ fixture: RetentionCleanupFixture,
+    id: String,
+    lastAttestedAt: String
+  ) throws -> URL {
+    let file = fixture.root.appendingPathComponent("recordings/\(id).mp4")
+    let contents = Data("retention-cleanup-fixture-\(id)".utf8)
+    try contents.write(to: file)
+    let snapshot = try IosBackupFileSnapshot.read(from: file)
+    var job = makeBackupJob(id: id)
+    job["filePath"] = file.path
+    job["state"] = "completed"
+    job["totalBytes"] = snapshot.byteCount
+    job["lastModified"] = snapshot.modifiedAtMilliseconds
+    job["contentSha256"] = SHA256.hash(data: contents)
+      .map { String(format: "%02x", $0) }.joined()
+    job["backupCompletedAt"] = "2020-01-01T00:00:00Z"
+    job = makeVerifiedStorageReclaimJob(job)
+    job["lastAttestedAt"] = lastAttestedAt
+    try fixture.store.upsert(job)
+    return file
+  }
+
+  /// 追加一段还没有电脑校验的录像（未备份或上传失败），用于验证兜底删除策略。
+  private func addUnbackedStorageReclaimJob(
+    _ fixture: RetentionCleanupFixture,
+    id: String,
+    state: String = "failed",
+    fileCreatedAt: String? = nil
+  ) throws -> URL {
+    let file = fixture.root.appendingPathComponent("recordings/\(id).mp4")
+    let contents = Data("unbacked-reclaim-fixture-\(id)".utf8)
+    try contents.write(to: file)
+    let snapshot = try IosBackupFileSnapshot.read(from: file)
+    var job = makeBackupJob(id: id)
+    job["filePath"] = file.path
+    job["state"] = state
+    job["totalBytes"] = snapshot.byteCount
+    job["lastModified"] = snapshot.modifiedAtMilliseconds
+    if let fileCreatedAt { job["fileCreatedAt"] = fileCreatedAt }
+    try fixture.store.upsert(job)
+    return file
+  }
+
   private func removeRetentionCleanupFixture(_ fixture: RetentionCleanupFixture) {
     fixture.api.drainSummaryQueueForTesting()
     fixture.defaults.removePersistentDomain(forName: fixture.suiteName)
@@ -4633,10 +5442,15 @@ class RunnerTests: XCTestCase {
 
   private func awaitInitializeResult(
     _ api: IosBackupHostApi,
-    autoEnabled: Bool = false
+    autoEnabled: Bool = false,
+    unbackedRetentionDays: Int? = nil
   ) async throws -> BackupSummaryDto {
     try await withCheckedThrowingContinuation { continuation in
-      api.initialize(request: ["autoEnabled": autoEnabled]) { result in
+      var request: [String?: Any?] = ["autoEnabled": autoEnabled]
+      if let unbackedRetentionDays {
+        request["unbackedRetentionDays"] = unbackedRetentionDays
+      }
+      api.initialize(request: request) { result in
         continuation.resume(with: result)
       }
     }
@@ -4800,5 +5614,72 @@ private actor AsyncMaintenanceTracker {
 
   func counts() -> (started: Int, active: Int, maximumActive: Int) {
     (started, active, maximumActive)
+  }
+}
+
+
+private final class TtsTestMessenger: NSObject, FlutterBinaryMessenger {
+  var onCall: ((FlutterMethodCall) -> Void)?
+
+  func send(onChannel channel: String, message: Data?) {
+    XCTAssertTrue(Thread.isMainThread)
+    if let message = message {
+      onCall?(FlutterStandardMethodCodec.sharedInstance().decodeMethodCall(message))
+    }
+  }
+
+  func send(onChannel channel: String, message: Data?, binaryReply callback: FlutterBinaryReply?) {
+    send(onChannel: channel, message: message)
+    callback?(nil)
+  }
+
+  func setMessageHandlerOnChannel(_ channel: String, binaryMessageHandler handler: FlutterBinaryMessageHandler?) -> FlutterBinaryMessengerConnection { 0 }
+  func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) {}
+}
+
+final class IosTtsThreadingTests: XCTestCase {
+  @MainActor
+  func testBackgroundDelegateCompletionReturnsToMainActor() async {
+    let messenger = TtsTestMessenger()
+    let plugin = SwiftFlutterTtsPlugin(channel: FlutterMethodChannel(name: "tts-test", binaryMessenger: messenger))
+    plugin.autoStopSharedSession = false
+    plugin.awaitSpeakCompletion = true
+    let result = expectation(description: "completion result on main thread")
+    plugin.speakResult = { value in
+      XCTAssertTrue(Thread.isMainThread)
+      XCTAssertEqual(value as? Int, 1)
+      result.fulfill()
+    }
+    let event = expectation(description: "completion event on main thread")
+    messenger.onCall = { call in
+      XCTAssertEqual(call.method, "speak.onComplete")
+      event.fulfill()
+    }
+    DispatchQueue.global().async {
+      plugin.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "测试"))
+    }
+    await fulfillment(of: [result, event], timeout: 5)
+    XCTAssertNil(plugin.speakResult)
+  }
+
+  @MainActor
+  func testBackgroundProgressCopiesTextBeforeReturningToMainActor() async {
+    let messenger = TtsTestMessenger()
+    let plugin = SwiftFlutterTtsPlugin(channel: FlutterMethodChannel(name: "tts-test", binaryMessenger: messenger))
+    let event = expectation(description: "progress event on main thread")
+    messenger.onCall = { call in
+      XCTAssertEqual(call.method, "speak.onProgress")
+      XCTAssertEqual(call.arguments as? [String: String], ["text": "测试播报", "word": "测试", "start": "0", "end": "2"])
+      event.fulfill()
+    }
+    DispatchQueue.global().async {
+      plugin.speechSynthesizer(AVSpeechSynthesizer(), willSpeakRangeOfSpeechString: NSRange(location: 0, length: 2), utterance: AVSpeechUtterance(string: "测试播报"))
+    }
+    await fulfillment(of: [event], timeout: 5)
+  }
+
+  func testBluetoothOptionKeepsHfpFlag() {
+    XCTAssertEqual(AudioCategoryOptions.iosAudioCategoryOptionsAllowBluetooth.toAVAudioSessionCategoryOptions(), .allowBluetoothHFP)
+    XCTAssertEqual(AVAudioSession.CategoryOptions.allowBluetoothHFP.rawValue, 4)
   }
 }

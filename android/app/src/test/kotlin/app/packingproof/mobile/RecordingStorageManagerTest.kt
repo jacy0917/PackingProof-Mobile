@@ -36,6 +36,11 @@ class RecordingStorageManagerTest {
     @Before
     fun setUp() {
         context.deleteDatabase("lan_backup.db")
+        // 本类用例固定为「优先保留录像」；「优先继续录制」由各自用例显式覆盖。
+        BackupStoragePolicyStore.save(
+            context,
+            mapOf("storageDeleteUnbackedOnPressure" to false),
+        )
         source = File(context.cacheDir, "storage-manager-test.mp4").apply {
             writeText("test-video", Charsets.UTF_8)
         }
@@ -55,13 +60,149 @@ class RecordingStorageManagerTest {
         val manager = RecordingStorageManager(
             context,
             store,
-            availableBytes = { RecordingStoragePolicy.TARGET_BYTES },
+            availableBytes = { BackupStoragePolicy.FALLBACK.targetBytes },
         )
 
         val result = manager.checkAndReclaim()
 
         assertFalse(result.jobsChanged)
         assertEquals(0, result.values["deletedCount"])
+    }
+
+    @Test
+    fun sufficientStorageFastCheckSkipsReclaimPath() {
+        val sufficient = RecordingStorageManager(
+            context,
+            store,
+            availableBytes = { BackupStoragePolicy.FALLBACK.warningBytes },
+        ).checkWithoutReclaimIfSufficient()
+        val low = RecordingStorageManager(
+            context,
+            store,
+            availableBytes = { 0 },
+        ).checkWithoutReclaimIfSufficient()
+
+        assertNotNull(sufficient)
+        assertEquals(false, sufficient!!.values["insufficient"])
+        assertEquals(0, sufficient.values["deletedCount"])
+        assertNull(low)
+    }
+
+    @Test
+    fun unbackedRecordingFollowsConfiguredPressurePolicy() {
+        val job = unbackedJob(source, "storage-manager-unbacked-session")
+
+        BackupStoragePolicyStore.save(
+            context,
+            mapOf("storageDeleteUnbackedOnPressure" to false),
+        )
+        val keepResult = manager().checkAndReclaim()
+
+        assertEquals(0, keepResult.values["deletedCount"])
+        assertTrue(source.exists())
+        assertNull(
+            LanBackupCleanupScheduler.nullableText(
+                store.readJob(job.getString("id"))!!,
+                "localDeletedAt",
+            ),
+        )
+
+        BackupStoragePolicyStore.save(
+            context,
+            mapOf("storageDeleteUnbackedOnPressure" to true),
+        )
+        val priorityResult = manager().checkAndReclaim()
+        val deleted = store.readJob(job.getString("id"))!!
+
+        assertEquals(1, priorityResult.values["deletedCount"])
+        assertTrue(priorityResult.jobsChanged)
+        assertFalse(source.exists())
+        assertNotNull(LanBackupCleanupScheduler.nullableText(deleted, "localDeletedAt"))
+        assertEquals(
+            "空间不足删除未备份录像",
+            LanBackupCleanupScheduler.nullableText(deleted, "cleanupReason"),
+        )
+    }
+
+    @Test
+    fun uploadingRecordingIsNeverDeletedEvenInPriorityMode() {
+        val job = unbackedJob(source, "storage-manager-uploading-session", state = "uploading")
+        BackupStoragePolicyStore.save(
+            context,
+            mapOf("storageDeleteUnbackedOnPressure" to true),
+        )
+
+        val result = manager().checkAndReclaim()
+
+        assertEquals(0, result.values["deletedCount"])
+        assertTrue(source.exists())
+        assertNull(
+            LanBackupCleanupScheduler.nullableText(
+                store.readJob(job.getString("id"))!!,
+                "localDeletedAt",
+            ),
+        )
+    }
+
+    @Test
+    fun confirmedBackupIsReclaimedBeforeUnbackedRecording() {
+        val verified = verifiedJob()
+        val secondSource = File(context.cacheDir, "storage-manager-priority.mp4").apply {
+            writeText("priority-test-video", Charsets.UTF_8)
+        }
+        try {
+            val unbacked = unbackedJob(secondSource, "storage-manager-priority-session")
+            var available = 0L
+            val manager = RecordingStorageManager(
+                context,
+                store,
+                availableBytes = { available },
+                beforeGuardedDeleteForTesting = { snapshot ->
+                    if (snapshot.getString("id") == verified.getString("id")) {
+                        available = BackupStoragePolicy.FALLBACK.targetBytes
+                    }
+                },
+            )
+            BackupStoragePolicyStore.save(
+                context,
+                mapOf("storageDeleteUnbackedOnPressure" to true),
+            )
+
+            val result = manager.checkAndReclaim()
+
+            assertEquals(1, result.values["deletedCount"])
+            assertFalse(source.exists())
+            assertTrue(secondSource.exists())
+            assertNull(
+                LanBackupCleanupScheduler.nullableText(
+                    store.readJob(unbacked.getString("id"))!!,
+                    "localDeletedAt",
+                ),
+            )
+        } finally {
+            secondSource.delete()
+        }
+    }
+
+    @Test
+    fun reclaimThresholdFollowsPolicyPushedFromDart() {
+        val availableBytes = 900L * 1024 * 1024
+        val manager = RecordingStorageManager(
+            context,
+            store,
+            availableBytes = { availableBytes },
+        )
+
+        // 未下发策略时使用兜底阈值（1GB），900MB 判为空间不足。
+        assertTrue(manager.checkAndReclaim().values["insufficient"] as Boolean)
+
+        BackupStoragePolicyStore.save(
+            context,
+            mapOf("storageMinimumBytes" to 512L * 1024 * 1024),
+        )
+
+        // 阈值改由下发值决定后，同一剩余空间不再算不足。
+        assertFalse(manager.checkAndReclaim().values["insufficient"] as Boolean)
     }
 
     @Test
@@ -96,6 +237,76 @@ class RecordingStorageManagerTest {
         val result = manager().checkAndReclaim()
 
         assertPreserved(job, result)
+    }
+
+    @Test
+    fun verifiedUploadMarkerReclaimsWithoutCallingTheComputer() {
+        verifiedJob()
+        val manager = RecordingStorageManager(context, store, availableBytes = { 0 })
+
+        val result = manager.checkAndReclaim()
+
+        assertEquals(1, result.values["deletedCount"])
+        assertFalse(source.exists())
+    }
+
+    @Test
+    fun oldUploadMarkerStillReclaimsWithoutRenewal() {
+        val staleAttestedAt = Instant.now().minusSeconds(30L * 24 * 60 * 60).toString()
+        val expectedBytes = source.length()
+        val job = verifiedJob(lastAttestedAt = staleAttestedAt)
+        val manager = RecordingStorageManager(context, store, availableBytes = { 0 })
+
+        val result = manager.checkAndReclaim()
+        val deleted = store.readJob(job.getString("id"))!!
+
+        assertEquals(1, result.values["deletedCount"])
+        assertEquals(expectedBytes, result.values["freedBytes"])
+        assertFalse(source.exists())
+        assertNotNull(LanBackupCleanupScheduler.nullableText(deleted, "localDeletedAt"))
+        val renewedAttestedAt =
+            LanBackupCleanupScheduler.nullableText(deleted, "lastAttestedAt")!!
+        assertEquals(staleAttestedAt, renewedAttestedAt)
+        assertNotNull(
+            LanBackupCleanupScheduler.nullableText(deleted, "verificationReceipt"),
+        )
+    }
+
+    @Test
+    fun incompleteProofPreservesSource() {
+        val staleAttestedAt = Instant.now().minusSeconds(3_600).toString()
+        verifiedJob(receipt = { JSONObject.NULL }, lastAttestedAt = staleAttestedAt)
+        val manager = RecordingStorageManager(context, store, availableBytes = { 0 })
+
+        val result = manager.checkAndReclaim()
+
+        assertEquals(0, result.values["deletedCount"])
+        assertTrue(source.exists())
+    }
+
+    @Test
+    fun multipleUploadMarkersReclaimWithoutComputer() {
+        val secondSource = File(context.cacheDir, "storage-manager-test-second.mp4").apply {
+            writeText("second-test-video", Charsets.UTF_8)
+        }
+        try {
+            val staleAttestedAt = Instant.now().minusSeconds(3_600).toString()
+            verifiedJob(lastAttestedAt = staleAttestedAt)
+            verifiedJob(
+                file = secondSource,
+                sessionId = "storage-manager-second-session",
+                lastAttestedAt = staleAttestedAt,
+            )
+            val manager = RecordingStorageManager(context, store, availableBytes = { 0 })
+
+            val result = manager.checkAndReclaim()
+
+            assertEquals(2, result.values["deletedCount"])
+            assertFalse(source.exists())
+            assertFalse(secondSource.exists())
+        } finally {
+            secondSource.delete()
+        }
     }
 
     @Test
@@ -331,23 +542,41 @@ class RecordingStorageManagerTest {
 
     private fun manager() = RecordingStorageManager(context, store, availableBytes = { 0 })
 
+    /** 未备份或未完成电脑校验的录像：没有回执，只有本地文件与任务行。 */
+    private fun unbackedJob(
+        file: File,
+        sessionId: String,
+        state: String = "failed",
+    ): JSONObject {
+        val job = store.upsertJob(file.path, sessions(sessionId)).job
+        return store.updateJob(job.getString("id"), job.getString("generation")) { current ->
+            current.put("state", state)
+                .put("totalBytes", file.length())
+                .put("lastModified", file.lastModified())
+            true
+        }!!
+    }
+
     private fun verifiedJob(
         receipt: (JSONObject) -> Any = ::signedReceipt,
         remoteRecordId: Long? = 7L,
-        sessionValues: JSONArray = sessions(),
+        file: File = source,
+        sessionId: String = "storage-manager-session",
+        lastAttestedAt: String = Instant.now().toString(),
+        sessionValues: JSONArray = sessions(sessionId),
     ): JSONObject {
-        val job = store.upsertJob(source.path, sessions()).job
+        val job = store.upsertJob(file.path, sessions(sessionId)).job
         return store.updateJob(job.getString("id"), job.getString("generation")) { current ->
             current.put("state", "completed")
                 .put("destinationComputerId", "host-1")
                 .put("backupCompletedAt", Instant.now().toString())
-                .put("contentSha256", sha256(source))
+                .put("contentSha256", sha256(file))
                 .put("verificationVersion", BackupRequestAuthentication.VERSION)
                 .put("remoteRecordId", 7L)
-                .put("sessions", sessions())
-                .put("lastAttestedAt", Instant.now().toString())
-                .put("totalBytes", source.length())
-                .put("lastModified", source.lastModified())
+                .put("sessions", sessions(sessionId))
+                .put("lastAttestedAt", lastAttestedAt)
+                .put("totalBytes", file.length())
+                .put("lastModified", file.lastModified())
             current.put("verificationReceipt", receipt(current))
                 .put("remoteRecordId", remoteRecordId ?: JSONObject.NULL)
                 .put("sessions", sessionValues)
@@ -423,9 +652,9 @@ class RecordingStorageManagerTest {
         )
     }
 
-    private fun sessions(): JSONArray = JSONArray().put(
+    private fun sessions(id: String = "storage-manager-session"): JSONArray = JSONArray().put(
         JSONObject()
-            .put("id", "storage-manager-session")
+            .put("id", id)
             .put("startedAt", "2026-08-23T09:30:00Z")
             .put("endedAt", "2026-08-23T09:30:01Z"),
     )

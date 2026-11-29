@@ -7,6 +7,43 @@ enum IosAudioSessionOwner: Hashable {
   case maxVolume
 }
 
+/// 音频会话激活失败时的重试与分类策略。
+///
+/// `AVAudioSession.setActive(true)` 在麦克风被通话或其他应用占用时会失败，
+/// 表现为 `NSOSStatusErrorDomain 561017449（!act）`。刚结束的通话往往一瞬间
+/// 就释放麦克风，所以先做有限次重试；仍然失败就抛带专用 code 的错误，交给
+/// Dart 明确提示操作员「麦克风被占用」，而不是笼统的摄像头不可用。
+enum IosAudioSessionActivationPolicy {
+  static let maximumAttempts = 3
+  static let retryDelaysSeconds: [TimeInterval] = [0.2, 0.5]
+  static let unavailableCode = "audio_session_unavailable"
+
+  static func retryDelay(afterFailedAttempt attempt: Int) -> TimeInterval? {
+    guard attempt >= 1, attempt <= retryDelaysSeconds.count else { return nil }
+    return retryDelaysSeconds[attempt - 1]
+  }
+
+  /// 失败时带上音频会话状态，便于判断是谁抢走了会话（通话、语音、录音、
+  /// 导航等都可能，不限于打电话）。
+  static func activationDiagnostics(
+    attempts: Int,
+    osStatus: Int?
+  ) -> [String: Any] {
+    let session = AVAudioSession.sharedInstance()
+    return [
+      "attempts": attempts,
+      "osStatus": osStatus ?? 0,
+      "otherAudioPlaying": session.isOtherAudioPlaying,
+      "secondaryAudioShouldBeSilencedHint":
+        session.secondaryAudioShouldBeSilencedHint,
+      "category": session.category.rawValue,
+      "mode": session.mode.rawValue,
+      "routeInputs": session.currentRoute.inputs.map(\.portType.rawValue),
+      "routeOutputs": session.currentRoute.outputs.map(\.portType.rawValue),
+    ]
+  }
+}
+
 protocol IosAudioSessionProtocol: AnyObject {
   func setCategory(
     _ category: AVAudioSession.Category,
@@ -31,9 +68,72 @@ final class IosSharedAudioSessionCoordinator {
   private let session: IosAudioSessionProtocol
   private let lock = NSLock()
   private var ownerCounts: [IosAudioSessionOwner: Int] = [:]
+  private var interruptionActive = false
+  private var lastInterruption: [String: Any]?
+  private var lastRouteChange: [String: Any]?
+  private var interruptionObserver: NSObjectProtocol?
+  private var routeObserver: NSObjectProtocol?
 
   init(session: IosAudioSessionProtocol) {
     self.session = session
+    let center = NotificationCenter.default
+    interruptionObserver = center.addObserver(
+      forName: AVAudioSession.interruptionNotification,
+      object: nil,
+      queue: nil
+    ) { [weak self] notification in
+      self?.recordInterruption(notification)
+    }
+    routeObserver = center.addObserver(
+      forName: AVAudioSession.routeChangeNotification,
+      object: nil,
+      queue: nil
+    ) { [weak self] notification in
+      self?.recordRouteChange(notification)
+    }
+  }
+
+  deinit {
+    let center = NotificationCenter.default
+    if let interruptionObserver { center.removeObserver(interruptionObserver) }
+    if let routeObserver { center.removeObserver(routeObserver) }
+  }
+
+  /// 记录系统级中断：通话、语音、Siri、闹钟等都会先发中断再抢走会话。
+  private func recordInterruption(_ notification: Notification) {
+    let info = notification.userInfo
+    let rawType = (info?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?
+      .intValue
+    let type = rawType.flatMap {
+      AVAudioSession.InterruptionType(rawValue: UInt($0))
+    }
+    var entry: [String: Any] = [
+      "type": type == .began ? "began" : "ended",
+    ]
+    if let rawReason = (info?[AVAudioSessionInterruptionReasonKey] as? NSNumber)?
+      .intValue
+    {
+      entry["reason"] = rawReason
+    }
+    lock.lock()
+    interruptionActive = type == .began
+    lastInterruption = entry
+    lock.unlock()
+  }
+
+  private func recordRouteChange(_ notification: Notification) {
+    let info = notification.userInfo
+    let rawReason =
+      (info?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.intValue
+    let previous = info?[AVAudioSessionRouteChangePreviousRouteKey]
+      as? AVAudioSessionRouteDescription
+    lock.lock()
+    lastRouteChange = [
+      "reason": rawReason ?? 0,
+      "previousInputs": previous?.inputs.map(\.portType.rawValue) ?? [],
+      "previousOutputs": previous?.outputs.map(\.portType.rawValue) ?? [],
+    ]
+    lock.unlock()
   }
 
   func acquire(_ owner: IosAudioSessionOwner) throws {
@@ -97,7 +197,41 @@ final class IosSharedAudioSessionCoordinator {
       mode: .videoRecording,
       options: [.defaultToSpeaker]
     )
-    try session.setActive(true, options: [])
+    var lastError: Error?
+    for attempt in 1...IosAudioSessionActivationPolicy.maximumAttempts {
+      do {
+        try session.setActive(true, options: [])
+        return
+      } catch {
+        // broad-catch: 激活失败先重试；最终仍失败会把原始错误和诊断一起抛给
+        // Dart，由上层提示「麦克风被占用」。
+        lastError = error
+        guard
+          let delay = IosAudioSessionActivationPolicy.retryDelay(
+            afterFailedAttempt: attempt
+          )
+        else {
+          break
+        }
+        // 通话刚结束时麦克风往往马上释放，等一小会儿再试一次即可恢复，
+        // 不必让操作员再看一次「摄像头不可用」。
+        Thread.sleep(forTimeInterval: delay)
+      }
+    }
+    // 这里仍持有 lock（由 acquire/ensureActive 调用），所以直接读中断/路由
+    // 记录，通知回调会等锁，不会并发改写。
+    var details = IosAudioSessionActivationPolicy.activationDiagnostics(
+      attempts: IosAudioSessionActivationPolicy.maximumAttempts,
+      osStatus: (lastError as NSError?)?.code
+    )
+    details["interruptionActive"] = interruptionActive
+    details["lastInterruption"] = lastInterruption
+    details["lastRouteChange"] = lastRouteChange
+    throw pigeonError(
+      "麦克风可能被通话或其他应用占用：\(lastError?.localizedDescription ?? "未知错误")",
+      code: IosAudioSessionActivationPolicy.unavailableCode,
+      details: details
+    )
   }
 }
 

@@ -562,7 +562,8 @@ data class CameraInitializeRequest (
   val videoCodec: String,
   val recordingSpec: String,
   val capabilityMode: String,
-  val recordingOrientation: String
+  val recordingOrientation: String,
+  val watermarkEnabled: Boolean
 )
  {
   companion object {
@@ -571,7 +572,8 @@ data class CameraInitializeRequest (
       val recordingSpec = pigeonVar_list[1] as String
       val capabilityMode = pigeonVar_list[2] as String
       val recordingOrientation = pigeonVar_list[3] as String
-      return CameraInitializeRequest(videoCodec, recordingSpec, capabilityMode, recordingOrientation)
+      val watermarkEnabled = pigeonVar_list[4] as Boolean
+      return CameraInitializeRequest(videoCodec, recordingSpec, capabilityMode, recordingOrientation, watermarkEnabled)
     }
   }
   fun toList(): List<Any?> {
@@ -580,6 +582,7 @@ data class CameraInitializeRequest (
       recordingSpec,
       capabilityMode,
       recordingOrientation,
+      watermarkEnabled,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -590,7 +593,7 @@ data class CameraInitializeRequest (
       return true
     }
     val other = other as CameraInitializeRequest
-    return PlatformApiPigeonUtils.deepEquals(this.videoCodec, other.videoCodec) && PlatformApiPigeonUtils.deepEquals(this.recordingSpec, other.recordingSpec) && PlatformApiPigeonUtils.deepEquals(this.capabilityMode, other.capabilityMode) && PlatformApiPigeonUtils.deepEquals(this.recordingOrientation, other.recordingOrientation)
+    return PlatformApiPigeonUtils.deepEquals(this.videoCodec, other.videoCodec) && PlatformApiPigeonUtils.deepEquals(this.recordingSpec, other.recordingSpec) && PlatformApiPigeonUtils.deepEquals(this.capabilityMode, other.capabilityMode) && PlatformApiPigeonUtils.deepEquals(this.recordingOrientation, other.recordingOrientation) && PlatformApiPigeonUtils.deepEquals(this.watermarkEnabled, other.watermarkEnabled)
   }
 
   override fun hashCode(): Int {
@@ -599,10 +602,11 @@ data class CameraInitializeRequest (
     result = 31 * result + PlatformApiPigeonUtils.deepHash(this.recordingSpec)
     result = 31 * result + PlatformApiPigeonUtils.deepHash(this.capabilityMode)
     result = 31 * result + PlatformApiPigeonUtils.deepHash(this.recordingOrientation)
+    result = 31 * result + PlatformApiPigeonUtils.deepHash(this.watermarkEnabled)
     return result
   }
   override fun toString(): String {
-    return "CameraInitializeRequest(videoCodec=$videoCodec, recordingSpec=$recordingSpec, capabilityMode=$capabilityMode, recordingOrientation=$recordingOrientation)"
+    return "CameraInitializeRequest(videoCodec=$videoCodec, recordingSpec=$recordingSpec, capabilityMode=$capabilityMode, recordingOrientation=$recordingOrientation, watermarkEnabled=$watermarkEnabled)"
   }
 }
 
@@ -1895,6 +1899,9 @@ interface SystemMediaPresenterHostApi {
   fun getVideoTrackMime(path: String, callback: (Result<String?>) -> Unit)
   fun getVideoDecodeSupport(callback: (Result<VideoDecodeSupportDto?>) -> Unit)
   fun openWithSystemPlayer(path: String, callback: (Result<Unit>) -> Unit)
+  fun supportsGalleryAutoBackup(callback: (Result<Boolean>) -> Unit)
+  fun requestGalleryWritePermission(callback: (Result<Boolean>) -> Unit)
+  fun saveVideoToGallery(path: String, callback: (Result<Unit>) -> Unit)
 
   companion object {
     /** The codec used by SystemMediaPresenterHostApi. */
@@ -1950,6 +1957,61 @@ interface SystemMediaPresenterHostApi {
             val args = message as List<Any?>
             val pathArg = args[0] as String
             api.openWithSystemPlayer(pathArg) { result: Result<Unit> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(PlatformApiPigeonUtils.wrapError(error))
+              } else {
+                reply.reply(PlatformApiPigeonUtils.wrapResult(null))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.packing_proof_mobile.SystemMediaPresenterHostApi.supportsGalleryAutoBackup$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            api.supportsGalleryAutoBackup{ result: Result<Boolean> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(PlatformApiPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(PlatformApiPigeonUtils.wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.packing_proof_mobile.SystemMediaPresenterHostApi.requestGalleryWritePermission$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            api.requestGalleryWritePermission{ result: Result<Boolean> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(PlatformApiPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(PlatformApiPigeonUtils.wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.packing_proof_mobile.SystemMediaPresenterHostApi.saveVideoToGallery$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pathArg = args[0] as String
+            api.saveVideoToGallery(pathArg) { result: Result<Unit> ->
               val error = result.exceptionOrNull()
               if (error != null) {
                 reply.reply(PlatformApiPigeonUtils.wrapError(error))
@@ -2715,7 +2777,7 @@ interface BackupNativeHostApi {
   fun disconnect(callback: (Result<Unit>) -> Unit)
   fun enqueueJob(request: Map<String?, Any?>, callback: (Result<Unit>) -> Unit)
   fun enqueueJobs(requests: List<Map<String?, Any?>>, callback: (Result<Unit>) -> Unit)
-  fun requeueJob(jobId: String, callback: (Result<Unit>) -> Unit)
+  fun requeueJob(jobId: String, manual: Boolean, callback: (Result<Unit>) -> Unit)
   fun cancelJob(jobId: String, callback: (Result<Unit>) -> Unit)
   fun updateRetentionSchedule(request: Map<String?, Any?>, callback: (Result<Unit>) -> Unit)
   fun availableRecordingStorageBytes(callback: (Result<Long?>) -> Unit)
@@ -2985,7 +3047,8 @@ interface BackupNativeHostApi {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
             val jobIdArg = args[0] as String
-            api.requeueJob(jobIdArg) { result: Result<Unit> ->
+            val manualArg = args[1] as Boolean
+            api.requeueJob(jobIdArg, manualArg) { result: Result<Unit> ->
               val error = result.exceptionOrNull()
               if (error != null) {
                 reply.reply(PlatformApiPigeonUtils.wrapError(error))

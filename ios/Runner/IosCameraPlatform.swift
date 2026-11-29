@@ -201,6 +201,26 @@ enum IosCameraVideoAppendPolicy {
   }
 }
 
+/// 实时水印计划迟到时的丢帧上限。
+///
+/// 计划短暂迟到时先丢帧保住水印；一个分段里累计丢帧超过上限就必须升级为
+/// 「无水印继续录」，由 Dart 侧停下后再补水印。否则计划持续迟到时整段录像
+/// 不再写入任何视频帧，用户侧看到的就是黑屏，而日志里什么错误都没有。
+struct IosLiveWatermarkSkipBudget: Equatable {
+  static let maximumSkippedFramesPerSegment = 30
+
+  private(set) var skippedFrames = 0
+
+  mutating func recordSkippedFrame() -> Bool {
+    skippedFrames += 1
+    return skippedFrames >= Self.maximumSkippedFramesPerSegment
+  }
+
+  mutating func reset() {
+    skippedFrames = 0
+  }
+}
+
 enum IosAudioSampleEnergyProbe {
   private static let maximumSamplesPerProbe = 256
 
@@ -291,28 +311,54 @@ enum IosAudioSampleEnergyProbe {
   }
 }
 
-/// iOS 始终使用同一个 AVFoundation 完整管线，不提供 Android 的三档
-/// surface 组合探测或运行时模式切换。
+enum IosCameraCapabilityMode: String {
+  case full
+  case encoderAnalysis = "encoder_analysis"
+  case alternating
+
+  var wireValue: String { rawValue }
+}
+
+/// iOS 使用同一个 AVFoundation 采集管线，但可按初始化时选定的工作模式
+/// 控制预览发布和录像期间的扫码，不需要重建 capture session。
 enum IosCameraCapabilityPolicy {
-  static func validateInitializationMode(_ mode: String) throws {
-    guard mode == "unverified" || mode == "full" else {
-      throw pigeonError(
-        "iOS 相机不支持能力模式 \(mode)",
-        code: "camera_capability_mode_unsupported"
-      )
+  static func mode(named rawMode: String) throws -> IosCameraCapabilityMode {
+    switch rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "", "unverified", "full":
+      return .full
+    case IosCameraCapabilityMode.encoderAnalysis.wireValue:
+      return .encoderAnalysis
+    case IosCameraCapabilityMode.alternating.wireValue:
+      return .alternating
+    default:
+      throw unsupportedModeError(rawMode)
     }
+  }
+
+  static func shouldPublishPreview(
+    mode: IosCameraCapabilityMode,
+    recordingActive: Bool
+  ) -> Bool {
+    !(mode == .encoderAnalysis && recordingActive)
+  }
+
+  static func allowsWorkScan(
+    mode: IosCameraCapabilityMode,
+    recordingActive: Bool
+  ) -> Bool {
+    !(mode == .alternating && recordingActive)
   }
 
   static func probeUnsupportedError(sequence: String) -> PigeonError {
     pigeonError(
-      "iOS 相机使用固定完整管线，不支持能力序列探测：\(sequence)",
+      "iOS 相机不支持能力序列探测：\(sequence)",
       code: "camera_capability_probe_unsupported"
     )
   }
 
-  static func modeSwitchUnsupportedError(mode: String) -> PigeonError {
+  static func unsupportedModeError(_ mode: String) -> PigeonError {
     pigeonError(
-      "iOS 相机使用固定完整管线，不支持能力模式切换：\(mode)",
+      "iOS 相机不支持能力模式：\(mode)",
       code: "camera_capability_mode_unsupported"
     )
   }
@@ -329,11 +375,57 @@ enum IosCameraStartRetryPolicy {
   }
 }
 
+/// 首次启动在权限完成后一次配置完整会话；只有已配置过的会话才做增量调整。
+///
+/// iOS 16 上先创建输出、授权后再补麦克风输入并立即启动，会让 CoreMedia 的
+/// 异步提交通知与采集管线启动交错，在 AVFCapture 内触发断言。
+struct IosCameraSessionSetupPlan: Equatable {
+  let configuresFullSession: Bool
+  let appliesIncrementalSettings: Bool
+
+  static func make(sessionConfigured: Bool) -> IosCameraSessionSetupPlan {
+    IosCameraSessionSetupPlan(
+      configuresFullSession: !sessionConfigured,
+      appliesIncrementalSettings: sessionConfigured
+    )
+  }
+}
+
 /// 为 metadata 输出提供低频的 Vision 兜底，避免旧设备的 AVFoundation
 /// 条码回调偶发停摆时完全没有识别结果。
 enum IosBarcodeVisionFallbackPolicy {
   static let minimumInterval: TimeInterval = 0.08
   static let recentCandidateWindow: TimeInterval = 0.15
+
+  /// 面单识别与历史扫码只认一维码，与 Dart 端 `BarcodeCandidatePolicy.workScanFormats`
+  /// 和电脑端 `AllowedFormats` 一致；二维码只服务于扫码连接电脑。
+  static let workScanFormats: Set<String> = [
+    "code128",
+    "code39",
+    "code93",
+    "codabar",
+  ]
+  static let pairingScanFormats: Set<String> = ["qr"]
+
+  /// 当前扫码用途能否用上这批候选。
+  ///
+  /// 只有能用的码才允许刷新「近期候选」窗口：面单上的二维码一直停在画面里，如果它
+  /// 也算近期候选，Vision 兜底会被持续抑制，条形码只能靠 AVFoundation metadata 识别，
+  /// 表现为「有二维码就扫不动、遮住二维码就很快」。
+  static func hasUsableCandidate(
+    formats: [String?],
+    pairingScan: Bool,
+    workScan: Bool
+  ) -> Bool {
+    var allowed = Set<String>()
+    if pairingScan { allowed.formUnion(pairingScanFormats) }
+    if workScan { allowed.formUnion(workScanFormats) }
+    guard !allowed.isEmpty else { return true }
+    return formats.contains { format in
+      guard let format, !format.isEmpty else { return false }
+      return allowed.contains(format)
+    }
+  }
 
   static func shouldSchedule(
     now: TimeInterval,
@@ -761,12 +853,24 @@ final class IosCameraHostApiImpl:
   )
   private let bufferLock = NSLock()
   private let stateLock = NSLock()
+  private let capabilityStateLock = NSLock()
   private let performanceLock = NSLock()
   private let visionStateLock = NSLock()
+  private let videoFrameStateLock = NSLock()
+  private var videoFramesReceived: Int64 = 0
+  private var videoFramesAppended: Int64 = 0
+  private var videoFramesSkippedWriterNotReady: Int64 = 0
+  private var videoFramesSkippedWatermark: Int64 = 0
+  private var lastAppendedVideoFrameAt: TimeInterval?
+  private var watermarkSkipBudget = IosLiveWatermarkSkipBudget()
   private let recordingLifecycle = IosCameraRecordingLifecycle()
+  /// 最后一次请求的屏幕常亮状态；锁屏会让录像被迫停止，所以要在诊断里留痕。
+  private var requestedIdleTimerDisabled = false
   private var barcodeBatchGate =
     IosLatestPendingGate<[BarcodeCandidateDto]>(minimumInterval: 0.1)
   private var barcodeGeneration: UInt64 = 0
+  private var capabilityMode = IosCameraCapabilityMode.full
+  private var capabilityRecordingActive = false
 
   private var textureId: Int64 = -1
   private var latestPixelBuffer: CVPixelBuffer?
@@ -777,6 +881,7 @@ final class IosCameraHostApiImpl:
   private var metadataOutput: AVCaptureMetadataOutput?
   private var sessionPresetName = "hd1920x1080"
   private var captureSize = (width: 1080, height: 1920)
+  private var sessionConfigured = false
 
   private var recordingSpecName = "hd1080p30"
   private var recordingFps = 30
@@ -788,6 +893,8 @@ final class IosCameraHostApiImpl:
   private var pairingScanEnabled = false
   private var workScanEnabled = false
   private var previewActive = true
+  /// 手电筒的目标状态：换镜头或恢复预览会重置硬件，需要据此重新点亮。
+  private var torchEnabled = false
   private var disposed = false
   private var recoveryRuntimeError = false
   private var runtimeErrorObserver: NSObjectProtocol?
@@ -801,6 +908,10 @@ final class IosCameraHostApiImpl:
   private var currentPath: String?
   private var currentTrackingNumber = ""
   private var currentWatermarkFailed = false
+
+  /// 「添加水印」开关：相机初始化时确定，本次相机生命周期内保持不变。
+  /// 关闭时预览与成片都不绘制水印，水印结论直接按已完成上报。
+  private var liveWatermarkEnabled = true
   private var currentWatermarkError: String?
   private var watermarkPreparationPending = false
   private var preservesWatermarkDuringSplit = false
@@ -872,7 +983,6 @@ final class IosCameraHostApiImpl:
         self?.recoveryRuntimeError = true
       }
     }
-    configureSession()
   }
 
   deinit {
@@ -914,9 +1024,10 @@ final class IosCameraHostApiImpl:
     completion: @escaping (Result<CameraInitializationDto, Error>) -> Void
   ) {
     do {
-      try IosCameraCapabilityPolicy.validateInitializationMode(
-        request.capabilityMode
+      let mode = try IosCameraCapabilityPolicy.mode(
+        named: request.capabilityMode
       )
+      setCapabilityModeState(mode)
     } catch {
       completion(.failure(error))
       return
@@ -934,16 +1045,24 @@ final class IosCameraHostApiImpl:
     }
     recordingOrientationName = ["landscapeLeft", "landscapeRight"].contains(request.recordingOrientation)
       ? request.recordingOrientation : "portrait"
+    liveWatermarkEnabled = request.watermarkEnabled
     sessionQueue.async { [weak self] in
       guard let self else {
         completion(.failure(pigeonError("摄像头已经关闭")))
         return
       }
       self.requestedRecordingSpecName = request.recordingSpec
-      self.applyCapturePreset(requestedSpec: request.recordingSpec)
       do {
         try self.acquireRecordingAudioSessionIfNeeded()
-        try self.addAudioInputIfNeeded()
+        let setupPlan = IosCameraSessionSetupPlan.make(
+          sessionConfigured: self.sessionConfigured
+        )
+        if setupPlan.configuresFullSession {
+          try self.configureSessionForInitialization()
+        } else if setupPlan.appliesIncrementalSettings {
+          self.applyCapturePreset(requestedSpec: request.recordingSpec)
+          try self.addAudioInputIfNeeded()
+        }
       } catch {
         completion(.failure(error))
         return
@@ -1056,6 +1175,8 @@ final class IosCameraHostApiImpl:
         true, owner: self.recordingActivityOwner
       )
       self.recordAudio = recordAudio
+      // 录像一开始就要求保持屏幕常亮，避免 30 秒左右自动锁屏停录。
+      self.setIdleTimerDisabled(true)
       do {
         try self.recordPerformanceStage(
           "ensureSession",
@@ -1317,6 +1438,7 @@ final class IosCameraHostApiImpl:
       let path = self.currentPath ?? ""
       let startedAt = self.currentStartedAtMs
       let endedAt = Int64(Date().timeIntervalSince1970 * 1000)
+      self.setIdleTimerDisabled(false)
       self.finishCurrentWriter { [weak self] finishResult in
         guard let self else {
           return
@@ -1368,6 +1490,34 @@ final class IosCameraHostApiImpl:
     }
   }
 
+  private func setCapabilityModeState(_ mode: IosCameraCapabilityMode) {
+    capabilityStateLock.lock()
+    capabilityMode = mode
+    capabilityStateLock.unlock()
+  }
+
+  private func capabilitySnapshot() -> (
+    mode: IosCameraCapabilityMode,
+    recordingActive: Bool
+  ) {
+    capabilityStateLock.lock()
+    defer { capabilityStateLock.unlock() }
+    return (capabilityMode, capabilityRecordingActive)
+  }
+
+  private func setCapabilityRecordingActive(_ active: Bool) {
+    capabilityStateLock.lock()
+    capabilityRecordingActive = active
+    let shouldResetBarcodeGate = capabilityMode == .alternating
+    capabilityStateLock.unlock()
+    guard shouldResetBarcodeGate else { return }
+    metadataQueue.async { [weak self] in
+      guard let self else { return }
+      self.barcodeGeneration &+= 1
+      self.barcodeBatchGate.reset()
+    }
+  }
+
   func getDiagnostics(
     completion: @escaping (Result<[String?: Any?]?, Error>) -> Void
   ) {
@@ -1415,6 +1565,8 @@ final class IosCameraHostApiImpl:
     let audioRoute = audioSession.currentRoute
     let lastSegment = lastSegmentDiagnosticsSnapshot()
     let performance = performanceDiagnosticsSnapshot()
+    let videoFrames = videoFrameDiagnosticsSnapshot()
+    let capability = capabilitySnapshot()
     completion(.success([
       "device": [
         "manufacturer": "Apple",
@@ -1428,6 +1580,8 @@ final class IosCameraHostApiImpl:
         "sessionRunning": session.isRunning,
         "previewActive": previewActive,
         "disposed": isDisposed,
+        "capabilityMode": capability.mode.wireValue,
+        "capabilityRecordingActive": capability.recordingActive,
         "workScanEnabled": metadataDiagnostics.1,
         "pairingScanEnabled": metadataDiagnostics.0,
         "metadataOutputAttached": metadataOutput != nil,
@@ -1448,6 +1602,11 @@ final class IosCameraHostApiImpl:
         },
         "visionFallbackLastError": visionDiagnostics.lastError,
         "videoOutputAttached": videoOutput != nil,
+        "videoFramesReceived": videoFrames.received,
+        "videoFramesAppended": videoFrames.appended,
+        "videoFramesSkippedWriterNotReady": videoFrames.skippedNotReady,
+        "videoFramesSkippedWatermark": videoFrames.skippedWatermark,
+        "lastAppendedVideoFrameAgeMs": videoFrames.lastAppendedAgeMs,
         "audioOutputAttached": audioOutput != nil,
         "recordingAudioActive": recordingAudioActive,
         "currentAudioSampleCount": currentAudioSampleCount,
@@ -1458,6 +1617,7 @@ final class IosCameraHostApiImpl:
         "currentAudioPeak": currentAudioPeak,
         "liveWatermarkFailed": currentWatermarkFailed,
         "liveWatermarkError": currentWatermarkError,
+        "idleTimerDisabled": requestedIdleTimerDisabled,
         "lastAudioSampleCount": lastAudioSampleCount,
         "lastAudioAppendFailedCount": lastAudioAppendFailedCount,
         "lastAudioLastError": lastAudioLastError,
@@ -1692,6 +1852,9 @@ final class IosCameraHostApiImpl:
         return
       }
       self.previewActive = active
+      // 预览开着（包括还没开始工作的待机扫码）就要求屏幕常亮；录像期间
+      // 不允许关闭预览，所以这里不会削弱录像期的常亮要求。
+      self.setIdleTimerDisabled(active)
       if active {
         self.configureOutputDelegates()
         if !self.session.isRunning {
@@ -1704,6 +1867,7 @@ final class IosCameraHostApiImpl:
           )))
           return
         }
+        self.applyTorchMode()
       } else {
         self.metadataQueue.sync {
           self.barcodeGeneration &+= 1
@@ -1722,19 +1886,37 @@ final class IosCameraHostApiImpl:
     completion: @escaping (Result<Bool, Error>) -> Void
   ) {
     sessionQueue.async { [weak self] in
-      guard let self, let device = self.videoDeviceInput?.device, device.hasTorch else {
+      guard let self else {
         completion(.success(false))
         return
       }
-      do {
-        try device.lockForConfiguration()
-        device.torchMode = enabled ? .on : .off
-        device.unlockForConfiguration()
-        completion(.success(true))
-      } catch {
-        completion(.success(false))
-      }
+      self.torchEnabled = enabled
+      completion(.success(self.applyTorchMode()))
     }
+  }
+
+  /// 把 `torchEnabled` 写入当前视频设备，返回手电筒是否真的点亮。
+  /// 必须在 `sessionQueue` 上调用。
+  @discardableResult
+  private func applyTorchMode() -> Bool {
+    guard let device = videoDeviceInput?.device, device.hasTorch else {
+      torchEnabled = false
+      return false
+    }
+    // 关灯永远可以执行；开灯要等硬件可用（过热、会话重配期间会短暂不可用）。
+    guard !torchEnabled || device.isTorchAvailable else { return false }
+    do {
+      try device.lockForConfiguration()
+      defer { device.unlockForConfiguration() }
+      if torchEnabled {
+        try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+      } else {
+        device.torchMode = .off
+      }
+    } catch {
+      return false
+    }
+    return torchEnabled
   }
 
   func switchCamera(
@@ -1773,7 +1955,22 @@ final class IosCameraHostApiImpl:
   }
 
   func setCapabilityMode(mode: String) throws {
-    throw IosCameraCapabilityPolicy.modeSwitchUnsupportedError(mode: mode)
+    let parsed = try IosCameraCapabilityPolicy.mode(named: mode)
+    capabilityStateLock.lock()
+    guard !capabilityRecordingActive else {
+      capabilityStateLock.unlock()
+      throw pigeonError(
+        "录像期间不能切换工作模式",
+        code: "camera_busy"
+      )
+    }
+    capabilityMode = parsed
+    capabilityStateLock.unlock()
+    metadataQueue.async { [weak self] in
+      guard let self else { return }
+      self.barcodeGeneration &+= 1
+      self.barcodeBatchGate.reset()
+    }
   }
 
   func dispose(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -1869,12 +2066,14 @@ final class IosCameraHostApiImpl:
       guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
         return
       }
+      let capability = capabilitySnapshot()
+      recordVideoFrameReceived()
       scheduleVisionFallback(for: pixelBuffer)
       var shouldAppendVideo = true
       var transientWatermarkFailure = false
       // 支持实时水印时，预览和成片始终复用同一份已烧录像素；Flutter
       // 不再在空闲/停止状态切换到另一套水印布局。
-      let watermarkRequired = !currentWatermarkFailed
+      let watermarkRequired = liveWatermarkEnabled && !currentWatermarkFailed
       if watermarkRequired {
         do {
           try liveWatermarkRenderer.apply(
@@ -1886,9 +2085,24 @@ final class IosCameraHostApiImpl:
           // broad-catch: 谓词只接收可重试的水印领域错误并保留录像连续性
           transientWatermarkFailure = true
           if writer != nil {
-            shouldAppendVideo = false
+            if watermarkSkipBudgetExhausted() {
+              // 计划持续迟到：继续写入无水印帧，由 Dart 侧停下后补水印；
+              // 继续等计划只会让整段录像没有任何视频帧，用户看到的就是黑屏。
+              currentWatermarkFailed = true
+              currentWatermarkError = "实时水印计划持续迟到：\(error)"
+              eventApi.nativeError(
+                message: "录像继续保存，但实时水印写入失败",
+                completion: { _ in }
+              )
+              transientWatermarkFailure = false
+            } else {
+              shouldAppendVideo = false
+              recordVideoFrameDropped(byWatermark: true)
+            }
           }
-          prepareInitialWatermarkPlanIfNeeded(from: pixelBuffer)
+          if !currentWatermarkFailed {
+            prepareInitialWatermarkPlanIfNeeded(from: pixelBuffer)
+          }
         } catch {
           if writer != nil {
             currentWatermarkFailed = true
@@ -1900,7 +2114,10 @@ final class IosCameraHostApiImpl:
           }
         }
       }
-      if IosLiveWatermarkHostPolicy.shouldPublishPreviewFrame(
+      if IosCameraCapabilityPolicy.shouldPublishPreview(
+        mode: capability.mode,
+        recordingActive: capability.recordingActive
+      ) && IosLiveWatermarkHostPolicy.shouldPublishPreviewFrame(
         watermarkRequired: watermarkRequired,
         transientPreparationFailure: transientWatermarkFailure
       ) {
@@ -1926,7 +2143,13 @@ final class IosCameraHostApiImpl:
     from connection: AVCaptureConnection
   ) {
     guard !isDisposed else { return }
-    guard pairingScanEnabled || workScanEnabled else { return }
+    let capability = capabilitySnapshot()
+    let effectiveWorkScan = workScanEnabled &&
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: capability.mode,
+        recordingActive: capability.recordingActive
+      )
+    guard pairingScanEnabled || effectiveWorkScan else { return }
     guard scanEngine != .vision else { return }
     let detectedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     let now = ProcessInfo.processInfo.systemUptime
@@ -1956,12 +2179,22 @@ final class IosCameraHostApiImpl:
       }
       metadataCandidateCount += Int64(candidates.count)
       metadataLastCandidateAt = now
-      markVisionCandidate(at: now)
-      handleBarcodeBatchAction(barcodeBatchGate.submit(
-        candidates,
-        now: ProcessInfo.processInfo.systemUptime
-      ), generation: barcodeGeneration)
+      // 只有本次扫码用得上的码才刷新近期候选，避免面单二维码把条形码的
+      // Vision 兜底压住。
+      if IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: candidates.map(\.format),
+        pairingScan: pairingScanEnabled,
+        workScan: effectiveWorkScan
+      ) {
+        markVisionCandidate(at: now)
+      }
     }
+    // Empty observations let Dart rearm a previously confirmed barcode after
+    // the label leaves the frame, including same-code stop recording.
+    handleBarcodeBatchAction(barcodeBatchGate.submit(
+      candidates,
+      now: ProcessInfo.processInfo.systemUptime
+    ), generation: barcodeGeneration)
   }
 
   /// metadata 输出是首选路径；Vision 只在没有近期候选时低频补偿，避免在新设备
@@ -1969,9 +2202,16 @@ final class IosCameraHostApiImpl:
   private func scheduleVisionFallback(for pixelBuffer: CVPixelBuffer) {
     guard !isDisposed else { return }
     guard scanEngine != .metadata else { return }
-    let scanningEnabled = metadataQueue.sync {
-      pairingScanEnabled || workScanEnabled
+    let (pairingScan, workScan) = metadataQueue.sync {
+      (pairingScanEnabled, workScanEnabled)
     }
+    let capability = capabilitySnapshot()
+    let effectiveWorkScan = workScan &&
+      IosCameraCapabilityPolicy.allowsWorkScan(
+        mode: capability.mode,
+        recordingActive: capability.recordingActive
+      )
+    let scanningEnabled = pairingScan || effectiveWorkScan
     guard scanningEnabled else { return }
     let now = ProcessInfo.processInfo.systemUptime
     let benchmarkMinimumInterval =
@@ -2001,7 +2241,9 @@ final class IosCameraHostApiImpl:
       self.runVisionFallback(
         on: pixelBuffer,
         orientation: orientation,
-        submittedAt: now
+        submittedAt: now,
+        pairingScan: pairingScan,
+        workScan: effectiveWorkScan
       )
     }
   }
@@ -2009,7 +2251,9 @@ final class IosCameraHostApiImpl:
   private func runVisionFallback(
     on pixelBuffer: CVPixelBuffer,
     orientation: CGImagePropertyOrientation,
-    submittedAt: TimeInterval
+    submittedAt: TimeInterval,
+    pairingScan: Bool,
+    workScan: Bool
   ) {
     let request = VNDetectBarcodesRequest()
     request.symbologies = Self.visionSymbologies
@@ -2049,7 +2293,13 @@ final class IosCameraHostApiImpl:
       visionLastError = nil
       if !candidates.isEmpty {
         visionCandidateCount += Int64(candidates.count)
-        visionLastCandidateAt = ProcessInfo.processInfo.systemUptime
+        if IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+          formats: candidates.map(\.format),
+          pairingScan: pairingScan,
+          workScan: workScan
+        ) {
+          visionLastCandidateAt = ProcessInfo.processInfo.systemUptime
+        }
       }
       visionScanInFlight = false
       visionStateLock.unlock()
@@ -2060,14 +2310,24 @@ final class IosCameraHostApiImpl:
             "latency_ms=\(durationMs) candidate_count=\(candidates.count)"
         )
       }
-      guard !candidates.isEmpty else { return }
-      markVisionCandidate(at: ProcessInfo.processInfo.systemUptime)
+      if IosBarcodeVisionFallbackPolicy.hasUsableCandidate(
+        formats: candidates.map(\.format),
+        pairingScan: pairingScan,
+        workScan: workScan
+      ) {
+        markVisionCandidate(at: ProcessInfo.processInfo.systemUptime)
+      }
       metadataQueue.async { [weak self] in
-        guard let self,
-              !self.isDisposed,
-              self.pairingScanEnabled || self.workScanEnabled else {
+        guard let self, !self.isDisposed else {
           return
         }
+        let capability = self.capabilitySnapshot()
+        let effectiveWorkScan = self.workScanEnabled &&
+          IosCameraCapabilityPolicy.allowsWorkScan(
+            mode: capability.mode,
+            recordingActive: capability.recordingActive
+          )
+        guard self.pairingScanEnabled || effectiveWorkScan else { return }
         self.handleBarcodeBatchAction(self.barcodeBatchGate.submit(
           candidates,
           now: ProcessInfo.processInfo.systemUptime
@@ -2241,74 +2501,116 @@ final class IosCameraHostApiImpl:
     ) ?? 30
   }
 
-  private func configureSession() {
-    sessionQueue.async { [weak self] in
-      guard let self else { return }
-      self.session.beginConfiguration()
+  /// 首次初始化必须在权限完成后调用，并且必须在 sessionQueue 上执行。
+  ///
+  /// 视频、麦克风和全部输出放在同一个配置事务中提交，避免首次授权时先挂
+  /// 音频输出、再补麦克风输入，与随后的 startRunning 形成 CoreMedia 配置
+  /// 通知竞态（崩溃点 BpvNbXN9ExAYg8G8VBQcnq）。
+  private func configureSessionForInitialization() throws {
+    guard !sessionConfigured else { return }
+    guard let videoDevice = Self.defaultVideoDevice(position: .back) else {
+      throw pigeonError(
+        "找不到可用的后置摄像头",
+        code: "camera_video_input_missing"
+      )
+    }
 
-      if let videoDevice = Self.defaultVideoDevice(position: .back) {
-        do {
-          let input = try AVCaptureDeviceInput(device: videoDevice)
-          if self.session.canAddInput(input) {
-            self.session.addInput(input)
-            self.videoDeviceInput = input
-            self.configureVideoDevice(videoDevice)
-          }
-        } catch {
-          self.eventApi.nativeError(
-            message: "打开摄像头失败：\(error.localizedDescription)",
-            completion: { _ in }
-          )
-        }
+    let videoInput = try AVCaptureDeviceInput(device: videoDevice)
+    let audioInput: AVCaptureDeviceInput?
+    if recordAudio {
+      guard let audioDevice = AVCaptureDevice.default(for: .audio) else {
+        throw pigeonError("未找到麦克风输入", code: "audio_input_missing")
       }
+      audioInput = try AVCaptureDeviceInput(device: audioDevice)
+    } else {
+      audioInput = nil
+    }
+
+    let videoOutput = AVCaptureVideoDataOutput()
+    // 保持系统缺省的丢弃迟到帧语义，避免视频帧在串行 sessionQueue 上堆积，
+    // 进而把 metadata 回调（扫码）长时间排挤掉，导致「偶尔能扫上、大部分扫不上」。
+    videoOutput.alwaysDiscardsLateVideoFrames = true
+    videoOutput.videoSettings = [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+    ]
+    let audioOutput = AVCaptureAudioDataOutput()
+    let metadataOutput = AVCaptureMetadataOutput()
+
+    session.beginConfiguration()
+    var addedInputs: [AVCaptureInput] = []
+    var addedOutputs: [AVCaptureOutput] = []
+    func attachInput(_ input: AVCaptureInput) throws {
+      guard session.canAddInput(input) else {
+        throw pigeonError(
+          "无法添加摄像头输入",
+          code: "camera_input_unavailable"
+        )
+      }
+      session.addInput(input)
+      addedInputs.append(input)
+    }
+    func attachOutput(_ output: AVCaptureOutput) throws {
+      guard session.canAddOutput(output) else {
+        throw pigeonError(
+          "摄像头输出不可用",
+          code: "camera_output_unavailable"
+        )
+      }
+      session.addOutput(output)
+      addedOutputs.append(output)
+    }
+
+    do {
+      try attachInput(videoInput)
+      if let audioInput {
+        try attachInput(audioInput)
+      }
+      self.videoDeviceInput = videoInput
+      configureVideoDevice(videoDevice)
 
       // 输入已经挂载后再协商 preset，避免 canSetSessionPreset 在旧设备上
       // 因为空 session 的能力判断过早而误选默认规格。
-      self.applyCapturePresetWithinConfiguration(
-        requestedSpec: self.requestedRecordingSpecName
+      applyCapturePresetWithinConfiguration(
+        requestedSpec: requestedRecordingSpecName
       )
+      try attachOutput(videoOutput)
+      try attachOutput(audioOutput)
+      try attachOutput(metadataOutput)
 
-      let videoOutput = AVCaptureVideoDataOutput()
-      // 保持系统缺省的丢弃迟到帧语义，避免视频帧在串行 sessionQueue 上堆积，
-      // 进而把 metadata 回调（扫码）长时间排挤掉，导致「偶尔能扫上、大部分扫不上」。
-      videoOutput.alwaysDiscardsLateVideoFrames = true
-      videoOutput.videoSettings = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-      ]
-      if self.session.canAddOutput(videoOutput) {
-        self.session.addOutput(videoOutput)
-        if let connection = videoOutput.connection(with: .video) {
-          // Flutter 纹理和写入器共同使用协商后的缓冲尺寸；最终方向只写入
-          // AVAssetWriterInput.transform，避免横屏设置物理旋转采集帧。
-          connection.videoOrientation = .portrait
-          connection.automaticallyAdjustsVideoMirroring = false
-          connection.isVideoMirrored = iosRecordingCaptureShouldMirror(
-            frontCamera: self.videoDeviceInput?.device.position == .front
-          )
-        }
-        self.videoOutput = videoOutput
+      if let connection = videoOutput.connection(with: .video) {
+        // Flutter 纹理和写入器共同使用协商后的缓冲尺寸；最终方向只写入
+        // AVAssetWriterInput.transform，避免横屏设置物理旋转采集帧。
+        connection.videoOrientation = .portrait
+        connection.automaticallyAdjustsVideoMirroring = false
+        connection.isVideoMirrored = iosRecordingCaptureShouldMirror(
+          frontCamera: videoDevice.position == .front
+        )
       }
-
-      let audioOutput = AVCaptureAudioDataOutput()
-      if self.session.canAddOutput(audioOutput) {
-        self.session.addOutput(audioOutput)
-        self.audioOutput = audioOutput
+      let availableTypes = metadataOutput.availableMetadataObjectTypes
+      metadataOutput.metadataObjectTypes = Self.supportedMetadataTypes.filter {
+        availableTypes.contains($0)
       }
-
-      let metadataOutput = AVCaptureMetadataOutput()
-      if self.session.canAddOutput(metadataOutput) {
-        self.session.addOutput(metadataOutput)
-        let availableTypes = metadataOutput.availableMetadataObjectTypes
-        metadataOutput.metadataObjectTypes = Self.supportedMetadataTypes.filter {
-          availableTypes.contains($0)
-        }
-        self.metadataOutput = metadataOutput
+      session.commitConfiguration()
+    } catch {
+      for output in addedOutputs {
+        session.removeOutput(output)
       }
-
-      self.session.commitConfiguration()
-      self.refreshRecordingFpsFromActiveFormat()
-      self.configureOutputDelegates()
+      for input in addedInputs {
+        session.removeInput(input)
+      }
+      self.videoDeviceInput = nil
+      session.commitConfiguration()
+      throw error
     }
+
+    videoDeviceInput = videoInput
+    audioDeviceInput = audioInput
+    self.videoOutput = videoOutput
+    self.audioOutput = audioOutput
+    self.metadataOutput = metadataOutput
+    sessionConfigured = true
+    refreshRecordingFpsFromActiveFormat()
+    configureOutputDelegates()
   }
 
   /// 旧设备默认对焦/曝光模式可能停留在锁定状态，导致面单距离变化时
@@ -2420,6 +2722,16 @@ final class IosCameraHostApiImpl:
     }
   }
 
+  /// 录像期间保持屏幕常亮：锁屏会让应用被系统挂起，录像被迫停止、文件只剩
+  /// 前面一截。Dart 侧的 wakelock 插件仍是主路径，这里在原生录像开始/结束
+  /// 各兜一层，并把请求状态写进诊断，便于确认"黑屏停录"是不是锁屏造成的。
+  private func setIdleTimerDisabled(_ disabled: Bool) {
+    requestedIdleTimerDisabled = disabled
+    DispatchQueue.main.async {
+      UIApplication.shared.isIdleTimerDisabled = disabled
+    }
+  }
+
   /// 恢复扫码输出配置。`AVCaptureOutput.connections` 本身只包含该 output
   /// 的 connection，因此从其中取出的首个 connection 即为当前 metadata output
   /// 的有效 connection；这里不遍历 session 中其他 output 的 connection。
@@ -2474,20 +2786,37 @@ final class IosCameraHostApiImpl:
       session.stopRunning()
     }
     guard let audioDevice = AVCaptureDevice.default(for: .audio) else {
+      if wasRunning {
+        session.startRunning()
+      }
       throw pigeonError("未找到麦克风输入", code: "audio_input_missing")
     }
+    let input: AVCaptureDeviceInput
     do {
-      let input = try AVCaptureDeviceInput(device: audioDevice)
-      guard session.canAddInput(input) else {
-        throw pigeonError("无法添加麦克风输入", code: "audio_input_missing")
-      }
-      session.addInput(input)
-      audioDeviceInput = input
+      input = try AVCaptureDeviceInput(device: audioDevice)
     } catch {
       if wasRunning {
         session.startRunning()
       }
       throw error
+    }
+    session.beginConfiguration()
+    do {
+      guard session.canAddInput(input) else {
+        throw pigeonError("无法添加麦克风输入", code: "audio_input_missing")
+      }
+      session.addInput(input)
+      audioDeviceInput = input
+      session.commitConfiguration()
+    } catch {
+      session.commitConfiguration()
+      if wasRunning {
+        session.startRunning()
+      }
+      throw error
+    }
+    if wasRunning {
+      session.startRunning()
     }
   }
 
@@ -2610,6 +2939,7 @@ final class IosCameraHostApiImpl:
         self.session.addInput(input)
         self.videoDeviceInput = input
         self.configureVideoDevice(device)
+        self.applyTorchMode()
         self.applyCapturePresetWithinConfiguration(
           requestedSpec: self.requestedRecordingSpecName
         )
@@ -2779,7 +3109,7 @@ final class IosCameraHostApiImpl:
       bufferLock.lock()
       let source = latestPixelBuffer
       bufferLock.unlock()
-      if let source {
+      if let source, liveWatermarkEnabled {
         do {
           try liveWatermarkRenderer.prepare(
             to: source,
@@ -2813,6 +3143,7 @@ final class IosCameraHostApiImpl:
     self.audioInput = audioInput
     self.pixelBufferAdaptor = adaptor
     self.currentPath = path
+    self.setCapabilityRecordingActive(true)
     self.currentTrackingNumber = trackingNumber
     // 同步首帧准备失败时仍允许专用队列重试；只有异步准备也失败才把本段
     // 标记为 partial，避免一次瞬时栅格化失败让整段永久失去水印。
@@ -2825,6 +3156,7 @@ final class IosCameraHostApiImpl:
     self.currentStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     self.currentSegmentSerial += 1
     self.writerSessionStarted = false
+    self.resetWatermarkSkipBudget()
     firstWrittenFrameTiming.begin(operation: operation)
     self.recordingAudioActive = recordAudio && audioInput != nil
     self.currentAudioSampleCount = 0
@@ -2835,7 +3167,7 @@ final class IosCameraHostApiImpl:
     self.currentAudioPeak = 0
     // 常规路径已在 writer 对外可见前准备好首份完整水印。没有预览帧或
     // 同步准备瞬时失败时才走后台重试；就绪前不写入无水印视频帧。
-    if !watermarkPrepared, let watermarkSourceBuffer {
+    if liveWatermarkEnabled, !watermarkPrepared, let watermarkSourceBuffer {
       prepareInitialWatermarkPlanIfNeeded(from: watermarkSourceBuffer)
     }
   }
@@ -2895,7 +3227,7 @@ final class IosCameraHostApiImpl:
       writer.startSession(atSourceTime: timestamp)
       writerSessionStarted = true
     }
-    IosCameraVideoAppendPolicy.appendWhenReady(
+    let appended = IosCameraVideoAppendPolicy.appendWhenReady(
       isReady: videoInput.isReadyForMoreMediaData,
       append: { [pixelBufferAdaptor] in
         pixelBufferAdaptor?.append(
@@ -2906,6 +3238,67 @@ final class IosCameraHostApiImpl:
       onWritten: { [firstWrittenFrameTiming] in
         firstWrittenFrameTiming.recordWrittenFrameIfNeeded()
       }
+    )
+    if appended {
+      recordVideoFrameAppended()
+    } else {
+      recordVideoFrameDropped(byWatermark: false)
+    }
+  }
+
+  private func recordVideoFrameReceived() {
+    videoFrameStateLock.lock()
+    videoFramesReceived += 1
+    videoFrameStateLock.unlock()
+  }
+
+  private func recordVideoFrameAppended() {
+    videoFrameStateLock.lock()
+    videoFramesAppended += 1
+    lastAppendedVideoFrameAt = ProcessInfo.processInfo.systemUptime
+    videoFrameStateLock.unlock()
+  }
+
+  private func recordVideoFrameDropped(byWatermark: Bool) {
+    videoFrameStateLock.lock()
+    if byWatermark {
+      videoFramesSkippedWatermark += 1
+    } else {
+      videoFramesSkippedWriterNotReady += 1
+    }
+    videoFrameStateLock.unlock()
+  }
+
+  /// 记录一次因水印计划迟到而丟掉的视频帧；返回 true 表示预算用尽，
+  /// 调用方必须升级为「无水印继续录」。
+  private func watermarkSkipBudgetExhausted() -> Bool {
+    videoFrameStateLock.lock()
+    defer { videoFrameStateLock.unlock() }
+    return watermarkSkipBudget.recordSkippedFrame()
+  }
+
+  private func resetWatermarkSkipBudget() {
+    videoFrameStateLock.lock()
+    watermarkSkipBudget.reset()
+    videoFrameStateLock.unlock()
+  }
+
+  private func videoFrameDiagnosticsSnapshot() -> (
+    received: Int64,
+    appended: Int64,
+    skippedNotReady: Int64,
+    skippedWatermark: Int64,
+    lastAppendedAgeMs: Int64?
+  ) {
+    videoFrameStateLock.lock()
+    defer { videoFrameStateLock.unlock() }
+    let now = ProcessInfo.processInfo.systemUptime
+    return (
+      videoFramesReceived,
+      videoFramesAppended,
+      videoFramesSkippedWriterNotReady,
+      videoFramesSkippedWatermark,
+      lastAppendedVideoFrameAt.map { Int64(max(0, (now - $0) * 1000)) }
     )
   }
 
@@ -2942,13 +3335,15 @@ final class IosCameraHostApiImpl:
       completion(.failure(IosCameraWriterFinishPolicy.missingWriterError()))
       return
     }
+    setCapabilityRecordingActive(false)
     firstWrittenFrameTiming.cancelIfNeeded()
     let completedPath = currentPath
     let completedStartedAt = currentStartedAtMs
     let completedSegmentId = currentSegmentId
     let completedSegmentSerial = currentSegmentSerial
+    // 关闭「添加水印」时片段生来就是最终成片：既不产生待补水印，也不按失败上报。
     let completedWatermarkDisposition: CameraWatermarkDisposition =
-      currentWatermarkFailed ? .failedPartial : .completed
+      liveWatermarkEnabled && currentWatermarkFailed ? .failedPartial : .completed
     let endedAt = Int64(Date().timeIntervalSince1970 * 1000)
     videoInput?.markAsFinished()
     audioInput?.markAsFinished()
@@ -2966,6 +3361,7 @@ final class IosCameraHostApiImpl:
     }
     self.watermarkPreparationPending = false
     writerSessionStarted = false
+    resetWatermarkSkipBudget()
     lastAudioSampleCount = currentAudioSampleCount
     lastAudioAppendFailedCount = currentAudioAppendFailedCount
     lastAudioLastError = currentAudioLastError

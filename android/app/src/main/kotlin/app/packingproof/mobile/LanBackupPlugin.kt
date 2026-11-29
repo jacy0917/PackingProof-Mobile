@@ -61,10 +61,15 @@ internal class LanBackupPlugin(
     fun initialize(request: Map<String?, Any?>): BackupSummaryDto {
         val unbackedDays = (request["unbackedRetentionDays"] as? Number)?.toInt()
         val backedDays = (request["backedRetentionDays"] as? Number)?.toInt()
+        val returnUnbackedDays = (request["returnUnbackedRetentionDays"] as? Number)?.toInt()
+        val returnBackedDays = (request["returnBackedRetentionDays"] as? Number)?.toInt()
         WorkManager.getInstance(context).cancelAllWorkByTag("lan-backup").result.get()
         if (store.migrateLegacyConnection() != null) credentials.clear()
         store.reconcileUnavailableJobs()
-        val retentionChanged = store.saveRetentionPolicies(unbackedDays, backedDays)
+        val retentionChanged = store.saveRetentionPolicies(
+            unbackedDays, backedDays, returnUnbackedDays, returnBackedDays,
+        )
+        BackupStoragePolicyStore.save(context, request)
         setAutoEnabled(request["autoEnabled"] as? Boolean ?: false)
         if (retentionChanged) {
             LanBackupCleanupScheduler.rescheduleAll(context, store)
@@ -94,6 +99,9 @@ internal class LanBackupPlugin(
         }
         store.setUploadsEnabled(enabled)
         if (enabled) schedulePending()
+        // 上传与保留期清理共用 lan-backup 标签；暂停上传会取消清理任务，
+        // 这里必须恢复调度，避免“暂停上传”连带停掉到期录像清理。
+        LanBackupCleanupScheduler.resumeRefreshOrScheduleNext(context, store)
     }
 
     fun loadAccessKey(): String = credentials.load() ?: ""
@@ -207,9 +215,12 @@ internal class LanBackupPlugin(
     }
 
     fun updateRetentionSchedule(request: Map<String?, Any?>) {
+        BackupStoragePolicyStore.save(context, request)
         val changed = store.saveRetentionPolicies(
             (request["unbackedRetentionDays"] as? Number)?.toInt(),
             (request["backedRetentionDays"] as? Number)?.toInt(),
+            (request["returnUnbackedRetentionDays"] as? Number)?.toInt(),
+            (request["returnBackedRetentionDays"] as? Number)?.toInt(),
         )
         if (changed) {
             LanBackupCleanupScheduler.rescheduleAll(context, store)
@@ -221,9 +232,26 @@ internal class LanBackupPlugin(
     fun reclaimStorageIfNeeded(): Map<String?, Any?> =
         storageManager.checkAndReclaim().values.mapKeys { it.key as String? }
 
+    fun reclaimStorageIfNeeded(
+        callback: (Result<Map<String?, Any?>>) -> Unit,
+    ) {
+        val sufficient = storageManager.checkWithoutReclaimIfSufficient()
+        if (sufficient != null) {
+            mainHandler.post {
+                callback(Result.success(sufficient.values.mapKeys { it.key as String? }))
+            }
+            return
+        }
+        submit(callback) { reclaimStorageIfNeeded() }
+    }
+
     fun availableRecordingStorageBytes(): Long? = availableRecordingStorageBytes(context)
 
-    fun requeueJob(id: String) {
+    /**
+     * 重新排队备份任务。[manual] 为 true 表示操作员手动上传：这一条不受
+     * 「暂停上传」总闸限制，直接排到上传链上。
+     */
+    fun requeueJob(id: String, manual: Boolean) {
         val sourceStatus = store.reconcileJobSource(id)
         if (sourceStatus != null && sourceStatus != LanBackupSourceStatus.AVAILABLE) {
             WorkManager.getInstance(context).cancelUniqueWork(WORK_PREFIX + id)
@@ -236,7 +264,11 @@ internal class LanBackupPlugin(
                 .put("failureKind", JSONObject.NULL)
             true
         } ?: error("找不到备份任务")
-        schedule(id, replace = true)
+        if (manual) {
+            scheduleManual(id)
+        } else {
+            schedule(id, replace = true)
+        }
     }
 
     fun cancelJob(id: String) {
@@ -298,6 +330,23 @@ internal class LanBackupPlugin(
         }
         LanBackupDispatcher.schedule(context)
         Log.i(TAG, "Upload dispatcher requested job=$id replace=$replace")
+    }
+
+    /**
+     * 手动上传：操作员的点按要真的把这一条传到电脑，所以不看「暂停上传」开关；
+     * 只要求已经配对并持有设备令牌，否则任务留在队列里等下次连接。
+     */
+    private fun scheduleManual(id: String) {
+        if (store.connection() == null) {
+            Log.w(TAG, "Manual upload queued job=$id reason=no_connection")
+            return
+        }
+        if (credentials.load().isNullOrBlank()) {
+            Log.w(TAG, "Manual upload queued job=$id reason=no_credential")
+            return
+        }
+        LanBackupDispatcher.schedule(context, jobId = id)
+        Log.i(TAG, "Manual upload requested job=$id")
     }
 
     private fun isAutoEnabled(): Boolean = context

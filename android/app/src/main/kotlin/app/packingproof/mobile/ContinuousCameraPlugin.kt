@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.BinaryMessenger
@@ -45,6 +46,12 @@ class ContinuousCameraPlugin(
                 call.argument<String>("recordingSpec"),
                 call.argument<String>("capabilityMode"),
                 call.argument<String>("recordingOrientation"),
+                // 参数缺省按"开"处理（跟设置里的默认一致），但缺了要留痕：
+                // 这个字段以前能被静默漏掉，现场只看到"水印自己回来了"。
+                (call.argument<Boolean>("watermarkEnabled") ?: run {
+                    Log.w("PackingProof.Camera", "initialize 没带 watermarkEnabled，按默认开启处理")
+                    true
+                }),
             )
             "ensurePermissions" -> ensurePermissions(
                 call.argument<Boolean>("recordAudio") == true,
@@ -90,6 +97,10 @@ class ContinuousCameraPlugin(
             }
             "setWorkScanEnabled" -> {
                 engine.setWorkScanEnabled(call.argument<Boolean>("enabled") == true)
+                result.success(null)
+            }
+            "setAnalysisBoost" -> {
+                engine.setAnalysisBoost(call.argument<Boolean>("active") == true)
                 result.success(null)
             }
             "setPreviewActive" -> {
@@ -149,6 +160,7 @@ class ContinuousCameraPlugin(
         recordingSpec: String?,
         capabilityMode: String?,
         recordingOrientation: String?,
+        watermarkEnabled: Boolean,
     ) {
         if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
@@ -156,7 +168,14 @@ class ContinuousCameraPlugin(
             lastVideoCodec = videoCodec
             lastRecordingSpec = recordingSpec
             lastCapabilityMode = capabilityMode
-            engine.initialize(result, videoCodec, recordingSpec, capabilityMode, recordingOrientation)
+            engine.initialize(
+                result,
+                videoCodec,
+                recordingSpec,
+                capabilityMode,
+                recordingOrientation,
+                watermarkEnabled,
+            )
             return
         }
         result.error("permission_denied", "需要摄像头权限才能工作", null)

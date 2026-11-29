@@ -166,6 +166,50 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
+  test('镜头列表按倍率升序把超广角放在最左', () async {
+    const MethodChannel channel = MethodChannel(
+      'app.packingproof.mobile/continuous_camera',
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          if (call.method == 'listCameras') {
+            return <Object?>[
+              <String, Object?>{
+                'cameraId': 'wide',
+                'focalLength': 5.4,
+                'zoomRatio': 1.0,
+                'isMain': true,
+              },
+              <String, Object?>{
+                'cameraId': 'ultra',
+                'focalLength': 2.0,
+                'zoomRatio': 0.5,
+              },
+              <String, Object?>{
+                'cameraId': 'tele',
+                'focalLength': 9.0,
+                'zoomRatio': 2.0,
+              },
+            ];
+          }
+          return null;
+        });
+    final ContinuousCameraService service = ContinuousCameraService(
+      channel: channel,
+    );
+
+    final List<NativeCameraLens> lenses = await service.listCameras();
+
+    expect(lenses.map((NativeCameraLens lens) => lens.cameraId), <String>[
+      'ultra',
+      'wide',
+      'tele',
+    ]);
+    await service.dispose();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+  });
+
   test('工作扫码和预览活跃状态使用独立的原生开关', () async {
     const MethodChannel channel = MethodChannel(
       'app.packingproof.mobile/continuous_camera',
@@ -187,6 +231,33 @@ void main() {
     expect(calls.first.method, 'setWorkScanEnabled');
     expect(calls.first.arguments, <String, Object>{'enabled': true});
     expect(calls.last.method, 'setPreviewActive');
+    expect(calls.last.arguments, <String, Object>{'active': false});
+    await service.dispose();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+  });
+
+  test('候选码提速通过控制通道下发', () async {
+    const MethodChannel channel = MethodChannel(
+      'app.packingproof.mobile/continuous_camera',
+    );
+    final List<MethodCall> calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          calls.add(call);
+          return null;
+        });
+    final ContinuousCameraService service = ContinuousCameraService(
+      channel: channel,
+    );
+
+    await service.setAnalysisBoost(true);
+    await service.setAnalysisBoost(false);
+
+    expect(calls, hasLength(2));
+    expect(calls.first.method, 'setAnalysisBoost');
+    expect(calls.first.arguments, <String, Object>{'active': true});
+    expect(calls.last.method, 'setAnalysisBoost');
     expect(calls.last.arguments, <String, Object>{'active': false});
     await service.dispose();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -464,6 +535,7 @@ void main() {
       'recordingSpec': 'smooth720p30',
       'recordingOrientation': 'portrait',
       'capabilityMode': 'unverified',
+      'watermarkEnabled': true,
     });
   });
 
@@ -503,6 +575,7 @@ void main() {
       'recordingSpec': 'hd1080p30',
       'recordingOrientation': 'portrait',
       'capabilityMode': 'encoder_analysis',
+      'watermarkEnabled': true,
     });
   });
 
@@ -543,6 +616,48 @@ void main() {
       'recordingSpec': 'hd1080p30',
       'recordingOrientation': 'portrait',
       'capabilityMode': 'unverified',
+      'watermarkEnabled': true,
+    });
+  });
+
+  test('初始化按开关传递水印设置', () async {
+    const MethodChannel channel = MethodChannel(
+      'app.packingproof.mobile/continuous_camera',
+    );
+    final List<MethodCall> calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          calls.add(call);
+          return <Object?, Object?>{
+            'textureId': 1,
+            'previewWidth': 1920,
+            'previewHeight': 1080,
+            'sensorOrientation': 90,
+            'fps': 30,
+            'videoMime': 'video/avc',
+            'flashAvailable': false,
+            'lensDirection': 'back',
+            'canSwitchCamera': false,
+          };
+        });
+    final ContinuousCameraService service = ContinuousCameraService(
+      channel: channel,
+    );
+    addTearDown(() async {
+      await service.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    await service.initialize(watermarkEnabled: false);
+
+    expect(calls.single.method, 'initialize');
+    expect(calls.single.arguments, <String, Object>{
+      'videoCodec': 'hevc',
+      'recordingSpec': 'hd1080p30',
+      'recordingOrientation': 'portrait',
+      'capabilityMode': 'unverified',
+      'watermarkEnabled': false,
     });
   });
 

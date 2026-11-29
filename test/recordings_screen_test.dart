@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:packing_proof_mobile/app/packing_proof_theme.dart';
 import 'package:packing_proof_mobile/models/barcode_marker.dart';
+import 'package:packing_proof_mobile/models/backup_retention_policy.dart';
 import 'package:packing_proof_mobile/models/lan_backup.dart';
 import 'package:packing_proof_mobile/models/recording_session.dart';
 import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
@@ -66,6 +67,50 @@ void main() {
       recordingsHistoryTitle('  手机2  ', ' 192.168.1.26 '),
       '手机2 · 192.168.1.26',
     );
+  });
+
+  testWidgets('自动备份到相册开关仅在支持时显示并说明额外占用存储', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    bool? requestedValue;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          galleryAutoBackupSupported: true,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onGalleryAutoBackupChanged: (bool enabled) async {
+            requestedValue = enabled;
+            return true;
+          },
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+
+    await _openSettingsEntry(tester, 'recording-settings-open');
+    final Finder setting = find.byKey(
+      const Key('gallery-auto-backup-settings'),
+    );
+    expect(setting, findsOneWidget);
+    expect(find.text('每段新录像完成后复制一份到系统相册，会额外占用一份存储空间'), findsOneWidget);
+
+    final Switch toggle = tester.widget<Switch>(
+      find.descendant(of: setting, matching: find.byType(Switch)),
+    );
+    toggle.onChanged?.call(true);
+    await tester.pumpAndSettle();
+    expect(requestedValue, isTrue);
   });
 
   testWidgets('待处理和失败水印录像显示状态且失败原片可播放', (WidgetTester tester) async {
@@ -257,38 +302,147 @@ void main() {
       ),
     );
 
-    final double workModeY = tester
-        .getTopLeft(find.byKey(const Key('work-mode-settings')))
+    final double scanEntryY = tester
+        .getTopLeft(find.byKey(const Key('scan-settings-open')))
         .dy;
-    final double retentionY = tester.getTopLeft(find.text('录像清理')).dy;
-    final double recordAudioY = tester
-        .getTopLeft(find.byKey(const Key('record-audio-settings')))
+    final double cleanupEntryY = tester
+        .getTopLeft(find.byKey(const Key('cleanup-settings-open')))
         .dy;
-    final double speechY = tester
-        .getTopLeft(find.byKey(const Key('speech-prompt-settings')))
+    final double recordingEntryY = tester
+        .getTopLeft(find.byKey(const Key('recording-settings-open')))
         .dy;
-    final double maxVolumeY = tester
-        .getTopLeft(find.byKey(const Key('max-volume-settings')))
-        .dy;
-    final double orderSpeechY = tester
-        .getTopLeft(find.byKey(const Key('order-speech-settings')))
+    final double orderEntryY = tester
+        .getTopLeft(find.byKey(const Key('order-receiver-open')))
         .dy;
 
-    expect(workModeY, lessThan(retentionY));
-    expect(retentionY, lessThan(speechY));
-    expect(retentionY, lessThan(recordAudioY));
-    expect(recordAudioY, lessThan(speechY));
-    expect(speechY, lessThan(maxVolumeY));
-    expect(maxVolumeY, lessThan(orderSpeechY));
+    // 一级只剩入口卡片：扫码与提示音 → 录像清理 → 录像设置 → 订单接收。
+    expect(scanEntryY, lessThan(cleanupEntryY));
+    expect(cleanupEntryY, lessThan(recordingEntryY));
+    expect(recordingEntryY, lessThan(orderEntryY));
+    expect(find.byKey(const Key('speech-prompt-settings')), findsNothing);
+    expect(find.byKey(const Key('max-volume-settings')), findsNothing);
     expect(find.textContaining('不会自动删除未备份录像'), findsNothing);
-    expect(find.byKey(const Key('retention-info-button')), findsOneWidget);
+    expect(find.byKey(const Key('retention-info-button')), findsNothing);
+    expect(find.text('超过保留时间且仍未完成电脑备份的录像将从本机永久删除'), findsNothing);
 
-    await tester.tap(find.byKey(const Key('retention-info-button')));
+    // 保留时间与清理说明都在二级页里；说明单独成卡并带标题。
+    await _openSettingsEntry(tester, 'cleanup-settings-open');
+    expect(find.text('发货录像清理'), findsOneWidget);
+    expect(find.text('退货录像清理'), findsOneWidget);
+    expect(find.byKey(const Key('cleanup-notes-card')), findsOneWidget);
+    expect(find.text('清理说明'), findsOneWidget);
+    // 发货与退货保留时间不同，说明按当前选择分别给出发货与退货提示。
+    expect(find.textContaining('1. 发货录像：未备份满 30 天后从本机删除'), findsOneWidget);
+    expect(
+      find.textContaining('2. 发货录像：电脑校验完成后满 7 天删除，删除前会向电脑确认'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('3. 退货录像：未备份满 3 天后从本机删除'), findsOneWidget);
+    expect(find.textContaining('5. 空间不足时按最老的优先删除'), findsOneWidget);
+    expect(find.textContaining('6. 正在上传的录像不会清理'), findsOneWidget);
+    // 发货与退货之间有一条分割线。
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('cleanup-settings-detail-card')),
+        matching: find.byType(Divider),
+      ),
+      findsNWidgets(2),
+    );
+
+    // 「扫码与提示音」二级页含扫码卡片与声音卡片。
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.text('扫码与提示音'), findsWidgets);
+    expect(find.byKey(const Key('work-mode-settings')), findsOneWidget);
+    // 语音提示与最大音量在同一个二级页的另一张卡片里。
+    expect(find.byKey(const Key('speech-prompt-settings')), findsOneWidget);
+    expect(find.byKey(const Key('max-volume-settings')), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('work-mode-settings'))).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const Key('speech-prompt-settings'))).dy,
+      ),
+    );
+    // 未提供条码长度回调时不显示该项（本用例未开启该能力）。
+    expect(
+      find.byKey(const Key('minimum-barcode-length-settings')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('清理说明随保留时间与清理策略变化', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await _openSettingsEntry(tester, 'cleanup-settings-open');
+
+    expect(find.textContaining('未备份满 30 天后从本机删除'), findsOneWidget);
+    expect(find.textContaining('5. 空间不足时按最老的优先删除'), findsOneWidget);
+    expect(find.textContaining('删掉的未备份录像无法恢复'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('unbacked-retention-dropdown')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('不清除').last);
     await tester.pumpAndSettle();
 
-    expect(find.text('录像清理说明'), findsOneWidget);
-    expect(find.textContaining('未备份录像超过'), findsOneWidget);
-    expect(find.textContaining('最老的'), findsOneWidget);
+    expect(find.textContaining('发货录像：未备份的不会自动清理'), findsOneWidget);
+
+    await tester.tap(find.text('优先保留录像'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('5. 空间不足时只清理电脑确认过的备份'), findsOneWidget);
+  });
+
+  testWidgets('设置页保留标题栏', (WidgetTester tester) async {
+    Future<void> pump({required bool embedded}) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RecordingsScreen(
+            mode: RecordingsScreenMode.settings,
+            embedded: embedded,
+            sessions: const [],
+            workMode: WorkMode.continuousScan,
+            speechEnabled: true,
+            maxVolumeEnabled: true,
+            onWorkModeChanged: (_) async {},
+            onSpeechEnabledChanged: (_) async {},
+            onMaxVolumeEnabledChanged: (_) async {},
+            onSpeechPreview: () async {},
+            onSessionUpdated: (_) async {},
+            onDeleteSessions: (_) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await pump(embedded: true);
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(find.text('设置'), findsOneWidget);
+    expect(find.byKey(const Key('scan-settings-card')), findsOneWidget);
+
+    await pump(embedded: false);
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(find.text('设置'), findsOneWidget);
   });
 
   testWidgets('面单条码最短长度可调整', (WidgetTester tester) async {
@@ -319,31 +473,42 @@ void main() {
       ),
     );
 
-    final Finder workCard = find.byKey(const Key('work-settings-card'));
+    final Finder scanCard = find.byKey(const Key('scan-settings-card'));
+    // 工作模式与条码长度都收进「扫码设置」二级页，一级只留入口。
     expect(
       find.descendant(
-        of: workCard,
+        of: scanCard,
         matching: find.byKey(const Key('minimum-barcode-length-settings')),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: scanCard,
+        matching: find.byKey(const Key('work-mode-settings')),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: scanCard,
+        matching: find.byKey(const Key('scan-settings-open')),
       ),
       findsOneWidget,
     );
     expect(
       find.descendant(
-        of: workCard,
+        of: scanCard,
         matching: find.byKey(const Key('video-codec-settings')),
       ),
       findsNothing,
     );
     expect(find.byKey(const Key('minimum-barcode-length-card')), findsNothing);
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.byKey(const Key('work-mode-settings')), findsOneWidget);
     expect(
-      tester.getTopLeft(find.byKey(const Key('work-mode-settings'))).dy,
-      lessThan(
-        tester
-            .getTopLeft(
-              find.byKey(const Key('minimum-barcode-length-settings')),
-            )
-            .dy,
-      ),
+      find.byKey(const Key('minimum-barcode-length-settings')),
+      findsOneWidget,
     );
     await tester.tap(find.byKey(const Key('minimum-barcode-length-dropdown')));
     await tester.pumpAndSettle();
@@ -380,9 +545,11 @@ void main() {
     );
 
     await tester.pumpWidget(build(running: false));
+    await _openSettingsEntry(tester, 'order-receiver-open');
     expect(find.text('重试'), findsOneWidget);
 
     await tester.pumpWidget(build(running: true));
+    await tester.pumpAndSettle();
     expect(find.text('重试'), findsNothing);
   });
 
@@ -409,28 +576,71 @@ void main() {
       ),
     );
 
-    final Finder workCard = find.byKey(const Key('work-settings-card'));
+    final Finder scanCard = find.byKey(const Key('scan-settings-card'));
+    final Finder cleanupCard = find.byKey(const Key('cleanup-settings-card'));
     final Finder recordingCard = find.byKey(
       const Key('recording-settings-card'),
     );
-    final Finder voiceCard = find.byKey(const Key('voice-settings-card'));
-    expect(workCard, findsOneWidget);
+    expect(scanCard, findsOneWidget);
+    expect(cleanupCard, findsOneWidget);
     expect(recordingCard, findsOneWidget);
-    expect(voiceCard, findsOneWidget);
+    // 语音与音量已并入「扫码与提示音」二级页，一级不再有语音卡片。
+    expect(find.byKey(const Key('voice-settings-card')), findsNothing);
 
     expect(
       find.descendant(
-        of: workCard,
-        matching: find.byKey(const Key('work-mode-settings')),
+        of: scanCard,
+        matching: find.byKey(const Key('scan-settings-open')),
       ),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: workCard, matching: find.text('录像清理')),
+      find.descendant(of: scanCard, matching: find.text('录像清理')),
+      findsNothing,
+    );
+    // 一级菜单只留入口卡片；二级页才放具体设置。
+    expect(
+      find.descendant(
+        of: cleanupCard,
+        matching: find.byKey(const Key('cleanup-settings-open')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: cleanupCard, matching: find.text('发货录像清理')),
       findsNothing,
     );
     expect(
-      find.descendant(of: recordingCard, matching: find.text('录像清理')),
+      find.descendant(of: cleanupCard, matching: find.text('退货录像清理')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: cleanupCard,
+        matching: find.byKey(const Key('storage-pressure-settings')),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: cleanupCard,
+        matching: find.byKey(const Key('cleanup-notes')),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: recordingCard,
+        matching: find.byKey(const Key('storage-pressure-settings')),
+      ),
+      findsNothing,
+    );
+    // 录像设置收进二级页，卡片里只留入口。
+    expect(
+      find.descendant(
+        of: recordingCard,
+        matching: find.byKey(const Key('recording-settings-open')),
+      ),
       findsOneWidget,
     );
     expect(
@@ -438,46 +648,74 @@ void main() {
         of: recordingCard,
         matching: find.byKey(const Key('video-codec-settings')),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.descendant(
         of: recordingCard,
         matching: find.byKey(const Key('recording-spec-settings')),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.descendant(
         of: recordingCard,
         matching: find.byKey(const Key('record-audio-settings')),
       ),
-      findsOneWidget,
-    );
-
-    expect(
-      find.descendant(
-        of: voiceCard,
-        matching: find.byKey(const Key('speech-prompt-settings')),
-      ),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: voiceCard,
-        matching: find.byKey(const Key('max-volume-settings')),
-      ),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: voiceCard,
-        matching: find.byKey(const Key('order-speech-settings')),
-      ),
       findsNothing,
     );
 
-    // 订单播报并入订单接收卡片，订单接收与关于保持独立卡片。
+    // 进入二级页后五项设置齐全。
+    await tester.tap(find.byKey(const Key('recording-settings-open')));
+    await tester.pumpAndSettle();
+    expect(find.text('录像设置'), findsOneWidget);
+    expect(find.byKey(const Key('video-codec-settings')), findsOneWidget);
+    expect(find.byKey(const Key('recording-spec-settings')), findsOneWidget);
+    expect(find.byKey(const Key('record-audio-settings')), findsOneWidget);
+    expect(find.byKey(const Key('watermark-settings')), findsOneWidget);
+    expect(find.byKey(const Key('gallery-auto-backup-settings')), findsNothing);
+    expect(
+      find.byKey(const Key('recording-orientation-settings')),
+      findsOneWidget,
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // 清理二级页含保留时间、清理策略入口与独立的清理说明卡片。
+    await tester.tap(find.byKey(const Key('cleanup-settings-open')));
+    await tester.pumpAndSettle();
+    expect(find.text('发货录像清理'), findsOneWidget);
+    expect(find.text('退货录像清理'), findsOneWidget);
+    expect(find.byKey(const Key('cleanup-notes-card')), findsOneWidget);
+    expect(find.text('清理说明'), findsOneWidget);
+    // 清理策略就在这一层，不再有第三层入口。
+    expect(find.byKey(const Key('storage-pressure-settings')), findsOneWidget);
+    expect(find.text('录像清理策略'), findsOneWidget);
+    expect(find.byKey(const Key('cleanup-policy-entry')), findsNothing);
+
+    // 回到一级设置页，后面的卡片断言才在树里。
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // 扫码卡片只留入口；语音提示与最大音量同卡。
+    expect(
+      find.descendant(
+        of: scanCard,
+        matching: find.byKey(const Key('scan-settings-open')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: scanCard,
+        matching: find.byKey(const Key('work-mode-settings')),
+      ),
+      findsNothing,
+    );
+    expect(find.byKey(const Key('speech-prompt-settings')), findsNothing);
+    expect(find.byKey(const Key('max-volume-settings')), findsNothing);
+
+    // 订单接收与播报收进二级页，一级只留入口。
     final Finder orderReceiverCard = find.byKey(
       const Key('order-receiver-settings'),
     );
@@ -485,20 +723,20 @@ void main() {
     expect(
       find.descendant(
         of: orderReceiverCard,
-        matching: find.byKey(const Key('order-speech-settings')),
+        matching: find.byKey(const Key('order-receiver-open')),
       ),
       findsOneWidget,
     );
     expect(
       find.descendant(
-        of: recordingCard,
-        matching: find.byKey(const Key('order-receiver-settings')),
+        of: orderReceiverCard,
+        matching: find.byKey(const Key('order-speech-settings')),
       ),
       findsNothing,
     );
     expect(
       find.descendant(
-        of: voiceCard,
+        of: recordingCard,
         matching: find.byKey(const Key('order-receiver-settings')),
       ),
       findsNothing,
@@ -511,6 +749,13 @@ void main() {
       ),
       findsNothing,
     );
+
+    // 进入订单接收二级页后，订单播报与接收地址都在里面。
+    await tester.tap(find.byKey(const Key('order-receiver-open')));
+    await tester.pumpAndSettle();
+    expect(find.text('订单接收'), findsWidgets);
+    expect(find.byKey(const Key('order-speech-settings')), findsOneWidget);
+    expect(find.byKey(const Key('order-receiver-address')), findsOneWidget);
   });
 
   testWidgets('录像方向胶囊按横左竖屏横右排列', (WidgetTester tester) async {
@@ -535,6 +780,9 @@ void main() {
         ),
       ),
     );
+
+    await tester.tap(find.byKey(const Key('recording-settings-open')));
+    await tester.pumpAndSettle();
 
     final SegmentedButton<RecordingOrientation> button = tester.widget(
       find.byType(SegmentedButton<RecordingOrientation>),
@@ -575,6 +823,8 @@ void main() {
       ),
     );
 
+    // 工作模式在「扫码设置」二级页里。
+    await _openSettingsEntry(tester, 'scan-settings-open');
     expect(find.byKey(const Key('work-mode-settings')), findsOneWidget);
     expect(find.text('连续扫码'), findsOneWidget);
     expect(find.text('同码停录'), findsOneWidget);
@@ -584,6 +834,90 @@ void main() {
 
     expect(selected, WorkMode.sameCodeStop);
     expect(find.textContaining('再次识别当前面单'), findsOneWidget);
+  });
+
+  testWidgets('清理策略使用胶囊选择并显示对应说明', (WidgetTester tester) async {
+    StoragePressurePolicy selected = StoragePressurePolicy.preserveRecording;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+          onBackupRetentionChanged:
+              ({
+                required UnbackedRetentionPolicy unbacked,
+                required BackedRetentionPolicy backed,
+                required UnbackedRetentionPolicy returnUnbacked,
+                required BackedRetentionPolicy returnBacked,
+                required StoragePressurePolicy storagePressurePolicy,
+              }) async {
+                selected = storagePressurePolicy;
+              },
+        ),
+      ),
+    );
+
+    await _openSettingsEntry(tester, 'cleanup-settings-open');
+
+    final SegmentedButton<StoragePressurePolicy> button = tester.widget(
+      find.byType(SegmentedButton<StoragePressurePolicy>),
+    );
+    expect(
+      button.segments.map((segment) => (segment.label as Text).data),
+      <String>['优先保留录像', '优先继续录制'],
+    );
+    expect(button.selected, <StoragePressurePolicy>{
+      StoragePressurePolicy.preserveRecording,
+    });
+    expect(find.text('录像清理策略'), findsWidgets);
+    expect(find.byKey(const Key('storage-pressure-settings')), findsOneWidget);
+    final Text warning = tester.widget<Text>(find.text('电脑可有可无，可能删除未备份录像'));
+    expect(
+      warning.style?.color,
+      Theme.of(tester.element(find.text('录像清理策略').first)).colorScheme.error,
+    );
+
+    await tester.tap(find.text('优先保留录像'));
+    await tester.pump();
+
+    expect(selected, StoragePressurePolicy.preserveFootage);
+    expect(find.text('只清理电脑确认过的备份，腾不出空间就停止录制'), findsOneWidget);
+  });
+
+  testWidgets('空间不足引导横幅的「去设置」会自动打开录像清理页', (WidgetTester tester) async {
+    bool cleanupOpened = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          autoOpenCleanup: true,
+          onCleanupOpened: () => cleanupOpened = true,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(cleanupOpened, isTrue);
+    expect(find.text('录像清理策略'), findsOneWidget);
   });
 
   testWidgets('语音设置可关闭并在开启时试听', (WidgetTester tester) async {
@@ -611,12 +945,8 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.byKey(const Key('speech-prompt-settings')),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    // 语音提示在「扫码与提示音」二级页里。
+    await _openSettingsEntry(tester, 'scan-settings-open');
     expect(find.byKey(const Key('speech-prompt-settings')), findsOneWidget);
     expect(find.text('离线自动使用系统语音'), findsOneWidget);
     await tester.tap(find.text('试听'));
@@ -656,12 +986,7 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.byKey(const Key('max-volume-enabled-switch')),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'scan-settings-open');
     expect(find.text('最大音量'), findsOneWidget);
     expect(find.text('工作时自动提高媒体音量'), findsOneWidget);
     await tester.ensureVisible(
@@ -694,11 +1019,12 @@ void main() {
         ),
       ),
     );
+    await _openSettingsEntry(tester, 'scan-settings-open');
     await tester.pump();
     expect(find.byKey(const Key('max-volume-settings')), findsNothing);
   });
 
-  testWidgets('能力矩阵同步控制相机、订单和电脑备份入口', (WidgetTester tester) async {
+  testWidgets('能力矩阵同步控制工作模式、订单和电脑备份入口', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(800, 2600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -711,8 +1037,11 @@ void main() {
           workMode: WorkMode.continuousScan,
           speechEnabled: true,
           maxVolumeEnabled: true,
-          showCameraCapabilityCard: true,
-          capabilityMode: CameraCapabilityMode.unverified,
+          cameraCapability: CameraCapabilitySettings(
+            shippingPreference: CameraCapabilityPreference.full,
+            returnPreference: CameraCapabilityPreference.full,
+            onPreferenceChanged: (_, _) async {},
+          ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -727,12 +1056,12 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(
-      find.byKey(const Key('camera-capability-settings-card')),
-      findsNothing,
-    );
     expect(find.byKey(const Key('order-receiver-settings')), findsNothing);
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.byKey(const Key('camera-work-mode-settings')), findsNothing);
 
+    // 换能力矩阵前先卸载整棵树，避免上一次压栈的二级页留在 Navigator 里
+    await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(
       MaterialApp(
         home: settings(
@@ -743,11 +1072,10 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(
-      find.byKey(const Key('camera-capability-settings-card')),
-      findsNothing,
-    );
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.byKey(const Key('camera-work-mode-settings')), findsNothing);
 
+    await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(
       MaterialApp(
         home: settings(
@@ -760,11 +1088,9 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(
-      find.byKey(const Key('camera-capability-settings-card')),
-      findsOneWidget,
-    );
     expect(find.byKey(const Key('order-receiver-settings')), findsOneWidget);
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.byKey(const Key('camera-work-mode-settings')), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     final _FakeBackupHostDiscovery unsupportedDiscovery =
@@ -819,6 +1145,287 @@ void main() {
     expect(supportedDiscovery.searchCount, 1);
   });
 
+  testWidgets('扫码与提示音里的工作模式可手动选择并回调', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 2600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    (RecordingOperationMode, CameraCapabilityPreference)? selected;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          capabilities: const PlatformCapabilities(<PlatformCapability>{
+            PlatformCapability.continuousCameraRecording,
+            PlatformCapability.cameraCapabilityNegotiation,
+          }),
+          sessions: const <RecordingSession>[],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          cameraCapability: CameraCapabilitySettings(
+            shippingPreference: CameraCapabilityPreference.full,
+            returnPreference: CameraCapabilityPreference.full,
+            onPreferenceChanged:
+                (
+                  RecordingOperationMode mode,
+                  CameraCapabilityPreference value,
+                ) async {
+                  selected = (mode, value);
+                },
+          ),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const Key('scan-settings-card')), findsOneWidget);
+    await _openSettingsEntry(tester, 'scan-settings-open');
+    expect(find.byKey(const Key('camera-work-mode-settings')), findsOneWidget);
+    // 工作模式卡片放最上面，扫码卡片在它下面
+    expect(find.byKey(const Key('camera-work-mode-card')), findsOneWidget);
+    expect(find.byKey(const Key('scan-settings-card-body')), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('camera-work-mode-card'))).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const Key('scan-settings-card-body'))).dy,
+      ),
+    );
+    expect(find.text('扫码模式'), findsOneWidget);
+    expect(find.text('摄像头工作模式'), findsNothing);
+
+    final Finder dropdown = find.byKey(
+      const Key('shipping-camera-work-mode-dropdown'),
+    );
+    expect(dropdown, findsOneWidget);
+    await tester.ensureVisible(dropdown);
+    await tester.tap(dropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.text(CameraCapabilityPreference.alternating.label).last,
+    );
+    await tester.pumpAndSettle();
+
+    expect(selected, (
+      RecordingOperationMode.shipping,
+      CameraCapabilityPreference.alternating,
+    ));
+    // 选完立即在页面上体现，不需要退出重进
+    expect(
+      find.byKey(const Key('shipping-camera-work-mode-description')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<Text>(
+            find.byKey(const Key('shipping-camera-work-mode-description')),
+          )
+          .data,
+      CameraCapabilityPreference.alternating.description,
+    );
+    expect(
+      find.descendant(
+        of: dropdown,
+        matching: find.text(CameraCapabilityPreference.alternating.label),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('发货和退货工作模式使用独立下拉框并分别回调', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final List<(RecordingOperationMode, CameraCapabilityPreference)> selected =
+        <(RecordingOperationMode, CameraCapabilityPreference)>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          capabilities: const PlatformCapabilities(<PlatformCapability>{
+            PlatformCapability.continuousCameraRecording,
+            PlatformCapability.cameraCapabilityNegotiation,
+          }),
+          sessions: const <RecordingSession>[],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          cameraCapability: CameraCapabilitySettings(
+            shippingPreference: CameraCapabilityPreference.encoderAnalysis,
+            returnPreference: CameraCapabilityPreference.alternating,
+            onPreferenceChanged:
+                (
+                  RecordingOperationMode mode,
+                  CameraCapabilityPreference value,
+                ) async {
+                  selected.add((mode, value));
+                },
+          ),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+    await _openSettingsEntry(tester, 'scan-settings-open');
+
+    final Finder shippingDropdown = find.byKey(
+      const Key('shipping-camera-work-mode-dropdown'),
+    );
+    final Finder returnDropdown = find.byKey(
+      const Key('return-camera-work-mode-dropdown'),
+    );
+    final Finder shippingDescription = find.byKey(
+      const Key('shipping-camera-work-mode-description'),
+    );
+    final Finder returnDescription = find.byKey(
+      const Key('return-camera-work-mode-description'),
+    );
+    expect(find.text('摄像头工作模式'), findsNothing);
+    expect(find.text('发货工作模式'), findsOneWidget);
+    expect(find.text('退货工作模式'), findsOneWidget);
+    expect(shippingDropdown, findsOneWidget);
+    expect(returnDropdown, findsOneWidget);
+    final Rect shippingLabelRect = tester.getRect(find.text('发货工作模式'));
+    final Rect returnLabelRect = tester.getRect(find.text('退货工作模式'));
+    final Rect shippingDropdownRect = tester.getRect(shippingDropdown);
+    final Rect returnDropdownRect = tester.getRect(returnDropdown);
+    expect(
+      find.descendant(
+        of: find
+            .ancestor(of: shippingDropdown, matching: find.byType(Row))
+            .first,
+        matching: find.text('发货工作模式'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find
+            .ancestor(of: returnDropdown, matching: find.byType(Row))
+            .first,
+        matching: find.text('退货工作模式'),
+      ),
+      findsOneWidget,
+    );
+    expect(shippingLabelRect.right, lessThan(shippingDropdownRect.left));
+    expect(returnLabelRect.right, lessThan(returnDropdownRect.left));
+    expect(
+      tester.widget<Text>(shippingDescription).data,
+      CameraCapabilityPreference.encoderAnalysis.description,
+    );
+    expect(
+      tester.widget<Text>(returnDescription).data,
+      CameraCapabilityPreference.alternating.description,
+    );
+
+    await tester.ensureVisible(shippingDropdown);
+    await tester.tap(shippingDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(CameraCapabilityPreference.full.label).last);
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(returnDropdown);
+    await tester.tap(returnDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.text(CameraCapabilityPreference.encoderAnalysis.label).last,
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.descendant(
+        of: shippingDropdown,
+        matching: find.text(CameraCapabilityPreference.full.label),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: returnDropdown,
+        matching: find.text(CameraCapabilityPreference.encoderAnalysis.label),
+      ),
+      findsOneWidget,
+    );
+    expect(selected, <(RecordingOperationMode, CameraCapabilityPreference)>[
+      (RecordingOperationMode.shipping, CameraCapabilityPreference.full),
+      (
+        RecordingOperationMode.returnGoods,
+        CameraCapabilityPreference.encoderAnalysis,
+      ),
+    ]);
+  });
+
+  testWidgets('扫二维码与扫码提示音开关默认关闭并可切换', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 2600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    bool? qrChanged;
+    bool? beepChanged;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          capabilities: const PlatformCapabilities(<PlatformCapability>{}),
+          sessions: const <RecordingSession>[],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          scanQrCodes: false,
+          scanBeepEnabled: false,
+          onScanQrCodesChanged: (bool value) async => qrChanged = value,
+          onScanBeepEnabledChanged: (bool value) async => beepChanged = value,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+    await _openSettingsEntry(tester, 'scan-settings-open');
+
+    final Finder qrSwitch = find.byKey(const Key('scan-qr-codes-switch'));
+    final Finder beepSwitch = find.byKey(const Key('scan-beep-switch'));
+    expect(qrSwitch, findsOneWidget);
+    expect(beepSwitch, findsOneWidget);
+
+    Switch switchOf(Finder row) => tester.widget<Switch>(
+      find.descendant(of: row, matching: find.byType(Switch)),
+    );
+    expect(switchOf(qrSwitch).value, isFalse);
+    expect(switchOf(beepSwitch).value, isFalse);
+
+    await tester.ensureVisible(qrSwitch);
+    await tester.tap(
+      find.descendant(of: qrSwitch, matching: find.byType(Switch)),
+    );
+    await tester.pump();
+    expect(qrChanged, isTrue);
+    expect(switchOf(qrSwitch).value, isTrue);
+
+    await tester.ensureVisible(beepSwitch);
+    await tester.tap(
+      find.descendant(of: beepSwitch, matching: find.byType(Switch)),
+    );
+    await tester.pump();
+    expect(beepChanged, isTrue);
+  });
+
   testWidgets('录制声音默认开启且可关闭', (WidgetTester tester) async {
     bool enabled = true;
     await tester.pumpWidget(
@@ -843,6 +1450,7 @@ void main() {
       ),
     );
 
+    await _openSettingsEntry(tester, 'recording-settings-open');
     expect(find.text('录制声音'), findsOneWidget);
     expect(find.text('关闭后录像不带声音'), findsOneWidget);
     await tester.ensureVisible(
@@ -850,6 +1458,42 @@ void main() {
     );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('record-audio-enabled-switch')));
+    await tester.pump();
+    expect(enabled, isFalse);
+  });
+
+  testWidgets('添加水印默认开启且可关闭', (WidgetTester tester) async {
+    bool enabled = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          mode: RecordingsScreenMode.settings,
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          watermarkEnabled: enabled,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onWatermarkEnabledChanged: (bool value) async {
+            enabled = value;
+          },
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+
+    await _openSettingsEntry(tester, 'recording-settings-open');
+    expect(find.text('添加水印'), findsOneWidget);
+    expect(find.text('关闭后录像不带时间和单号水印'), findsOneWidget);
+    await tester.ensureVisible(
+      find.byKey(const Key('watermark-enabled-switch')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('watermark-enabled-switch')));
     await tester.pump();
     expect(enabled, isFalse);
   });
@@ -864,6 +1508,7 @@ void main() {
           workMode: WorkMode.continuousScan,
           speechEnabled: true,
           maxVolumeEnabled: true,
+          preferredVideoCodec: RecordingVideoCodec.hevc,
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -877,12 +1522,7 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.text('H.264 兼容优先'),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'recording-settings-open');
     await tester.tap(find.text('H.264 兼容优先'));
     await tester.pumpAndSettle();
 
@@ -913,12 +1553,7 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.text('720p'),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'recording-settings-open');
     expect(find.text('4K'), findsNothing);
     expect(find.text('1920 × 1080 · 30 帧 · 日常推荐'), findsOneWidget);
     await tester.tap(find.text('720p'));
@@ -954,12 +1589,7 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.text('4K'),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'recording-settings-open');
     await tester.tap(find.text('4K'));
     await tester.pumpAndSettle();
 
@@ -991,12 +1621,7 @@ void main() {
       ),
     );
 
-    await tester.dragUntilVisible(
-      find.text('4K'),
-      find.byType(ListView).first,
-      const Offset(0, -120),
-    );
-    await tester.pumpAndSettle();
+    await _openSettingsEntry(tester, 'recording-settings-open');
 
     expect(find.text('4K'), findsOneWidget);
     expect(find.text('1080p'), findsOneWidget);
@@ -1068,7 +1693,7 @@ void main() {
     expect(find.text('0 MB'), findsOneWidget);
     expect(
       tester.getCenter(find.text('本机今日')).dx,
-      lessThan(tester.getCenter(find.text('本机全部')).dx),
+      lessThan(tester.getCenter(find.text('本地全部')).dx),
     );
     final Text totalSizeText = tester.widget<Text>(find.text('0 MB'));
     final List<InlineSpan> totalSizeParts =
@@ -2001,7 +2626,12 @@ void main() {
             connectionStatus: LanConnectionStatus.offline,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async {
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async {
                 loadCount++;
                 return const RemoteRecordingPage.empty();
               },
@@ -2042,6 +2672,236 @@ void main() {
         tester.element(find.byKey(const Key('delete-computer-button'))),
       ).colorScheme.error,
     );
+  });
+
+  testWidgets('电脑离线时仍显示本地页码并能翻页', (WidgetTester tester) async {
+    int loadCount = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: List.generate(
+            21,
+            (i) => _session(
+              'local-$i',
+              'CODE-$i',
+              DateTime(2026, 9, 12).subtract(Duration(minutes: i)),
+              filePath: 'pubspec.yaml',
+            ),
+          ),
+          historyPageSize: 20,
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: LanBackupSnapshot(
+            endpoint: LanBackupEndpoint(
+              baseUri: Uri.parse('http://192.168.1.20:5280'),
+              accessKey: '',
+              computerId: 'computer-1',
+              computerName: '仓库电脑',
+            ),
+            connectionStatus: LanConnectionStatus.offline,
+          ),
+          onLoadRemoteRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async {
+                loadCount++;
+                return const RemoteRecordingPage.empty();
+              },
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onAutoBackupChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('recording-page-next')),
+      400,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('1 / 2 页'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('recording-page-next')));
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 2 页'), findsOneWidget);
+    expect(loadCount, 0);
+  });
+
+  testWidgets('业务类型筛选同步传给本地和电脑查询，取消恢复全部', (WidgetTester tester) async {
+    final localModes = <RecordingOperationMode?>[];
+    final remoteModes = <RecordingOperationMode?>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: const [],
+          historyPageSize: 20,
+          onLoadLocalRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+                start,
+                end,
+              }) async {
+                localModes.add(operationMode);
+                return LocalRecordingPage(
+                  data: const [],
+                  page: page,
+                  pageSize: pageSize,
+                  total: 0,
+                );
+              },
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: LanBackupSnapshot(
+            endpoint: LanBackupEndpoint(
+              baseUri: Uri.parse('http://192.168.1.20:5280'),
+              accessKey: '',
+              computerId: 'computer-1',
+              computerName: '仓库电脑',
+            ),
+            connectionStatus: LanConnectionStatus.connected,
+          ),
+          onLoadRemoteRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async {
+                remoteModes.add(operationMode);
+                return const RemoteRecordingPage.empty();
+              },
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onAutoBackupChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(
+      find.byKey(const Key('recording-source-filter')),
+    );
+    await tester.tap(find.byKey(const Key('recording-source-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '退货'));
+    await tester.tap(find.text('应用筛选'));
+    await tester.pumpAndSettle();
+    expect(localModes.last, RecordingOperationMode.returnGoods);
+    expect(remoteModes.last, RecordingOperationMode.returnGoods);
+    expect(find.text('全部来源 · 退货'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('recording-source-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '全部类型'));
+    await tester.tap(find.text('应用筛选'));
+    await tester.pumpAndSettle();
+    expect(localModes.last, isNull);
+    expect(remoteModes.last, isNull);
+  });
+
+  testWidgets('来源设备名换页后仍记得，改名后立即显示新名字', (WidgetTester tester) async {
+    final DateTime startedAt = DateTime(2026, 9, 13, 10);
+    RemoteRecording slaveRecording(String name) => RemoteRecording(
+      id: 21,
+      trackingNumber: 'S-1',
+      startedAt: startedAt,
+      duration: const Duration(seconds: 5),
+      sourceType: 'external',
+      sourceDeviceId: 'slave-1',
+      sourceDeviceName: name,
+      sourceSessionId: '',
+      contentSha256: 'sha',
+      playUri: Uri.parse('http://192.168.1.20/video/21'),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: const <RecordingSession>[],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: LanBackupSnapshot(
+            deviceId: 'this-phone',
+            deviceName: '手机3',
+            endpoint: LanBackupEndpoint(
+              baseUri: Uri.parse('http://192.168.1.20:5280'),
+              accessKey: '',
+              computerId: 'computer-1',
+              computerName: '仓库电脑',
+            ),
+            connectionStatus: LanConnectionStatus.connected,
+          ),
+          onLoadRemoteRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: switch (keyword) {
+                  '没有这台设备' => const <RemoteRecording>[],
+                  '改名后' => <RemoteRecording>[slaveRecording('安卓5')],
+                  _ => <RemoteRecording>[slaveRecording('从机2')],
+                },
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Finder filterLabel(String text) => find.descendant(
+      of: find.byKey(const Key('recording-source-filter')),
+      matching: find.text(text),
+    );
+
+    await tester.ensureVisible(
+      find.byKey(const Key('recording-source-filter')),
+    );
+    await tester.tap(find.byKey(const Key('recording-source-filter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '从机2'));
+    await tester.tap(find.text('应用筛选'));
+    await tester.pumpAndSettle();
+    expect(filterLabel('从机2'), findsOneWidget);
+
+    // 换一次搜索条件后这台设备的录像页已经不在当前列表里，名字仍然记着。
+    await tester.enterText(find.byKey(const Key('recording-search')), '没有这台设备');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(filterLabel('从机2'), findsOneWidget);
+    expect(filterLabel('其他设备'), findsNothing);
+
+    // 设备改名后必须显示新名字，记住的旧名字不能压过刚刚观测到的名字。
+    await tester.enterText(find.byKey(const Key('recording-search')), '改名后');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(filterLabel('安卓5'), findsOneWidget);
+    expect(filterLabel('从机2'), findsNothing);
   });
 
   testWidgets('删除电脑需要两次确认并显示名称与地址', (WidgetTester tester) async {
@@ -2597,6 +3457,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -2685,6 +3546,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) => loadPage(page: page, pageSize: pageSize),
@@ -2768,6 +3630,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -2813,6 +3676,7 @@ void main() {
       required int page,
       required int pageSize,
       String keyword = '',
+      operationMode,
       DateTime? start,
       DateTime? end,
     }) async {
@@ -2879,6 +3743,7 @@ void main() {
       required int page,
       required int pageSize,
       String keyword = '',
+      operationMode,
     }) async {
       requestedPages.add(page);
       requestedKeywords.add(keyword);
@@ -3005,14 +3870,18 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1 ? <RemoteRecording>[remote] : const [],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 1,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1 ? <RemoteRecording>[remote] : const [],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 1,
+              ),
           onLoadRemoteRecordingStatuses: (ids) async => {
             7: (
               status: RemoteRecordingStatus.deleted,
@@ -3119,16 +3988,20 @@ void main() {
             deviceName: '手机1',
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[computerRecording]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[computerRecording]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -3228,16 +4101,20 @@ void main() {
             deviceName: '手机1',
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remote]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remote]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -3330,14 +4207,18 @@ void main() {
             deviceName: '手机1',
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1 ? recordings : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: recordings.length,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1 ? recordings : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: recordings.length,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -3362,6 +4243,105 @@ void main() {
       (phone2Chip.decoration as BoxDecoration).color,
       isNot((phone3Chip.decoration as BoxDecoration).color),
     );
+  });
+
+  testWidgets('本机原片已清理的任务不再显示等待续传', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final DateTime startedAt = DateTime(2026, 7, 18, 12);
+    final String cleanedPath =
+        '${Directory.systemTemp.path}/cleaned-recording.mp4';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: <RecordingSession>[
+            _session('cleaned', 'CLEANED', startedAt, filePath: cleanedPath),
+          ],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: const LanBackupSnapshot(
+            autoEnabled: true,
+            summary: LanBackupSummary(totalCount: 1, pausedCount: 1),
+          ),
+          onLoadBackupJobsForPaths: (Iterable<String> requestedPaths) async =>
+              _backupJobsForPaths(
+                requestedPaths: requestedPaths,
+                jobs: <LanBackupJob>[
+                  LanBackupJob(
+                    id: 'cleaned',
+                    filePath: cleanedPath,
+                    state: LanBackupJobState.paused,
+                    uploadedBytes: 0,
+                    totalBytes: 1024,
+                    localDeletedAt: DateTime(2026, 7, 19, 9),
+                  ),
+                ],
+              ),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('本机已清理'), findsOneWidget);
+    expect(find.text('等待续传'), findsNothing);
+  });
+
+  testWidgets('电脑备份状态说明本机原片已清理无法上传', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: const [],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: LanBackupSnapshot(
+            autoEnabled: true,
+            endpoint: LanBackupEndpoint(
+              baseUri: Uri.parse('http://192.168.1.20:5280'),
+              accessKey: '',
+              computerId: 'computer-1',
+              computerName: '仓库电脑',
+            ),
+            summary: LanBackupSummary(
+              totalCount: 1,
+              pausedCount: 1,
+              problemJob: LanBackupJob(
+                id: 'job-1',
+                filePath: 'cleaned-recording.mp4',
+                state: LanBackupJobState.paused,
+                uploadedBytes: 0,
+                totalBytes: 1024,
+                errorMessage: '网络中断，等待自动续传',
+                localDeletedAt: DateTime(2026, 7, 19, 9),
+              ),
+            ),
+            connectionStatus: LanConnectionStatus.connected,
+          ),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+
+    expect(find.text('本机原片已清理，无法上传'), findsOneWidget);
+    expect(find.text('等待自动续传'), findsNothing);
   });
 
   testWidgets('已备份、等待续传和未备份标签使用不同颜色', (WidgetTester tester) async {
@@ -3568,27 +4548,31 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[
-                            remote(
-                              id: 1,
-                              deviceId: 'another-phone',
-                              code: 'OTHER-PHONE',
-                            ),
-                            remote(
-                              id: 2,
-                              deviceId: 'this-phone',
-                              code: 'THIS-PHONE',
-                            ),
-                          ]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 2,
-                    deviceTotal: 1,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[
+                        remote(
+                          id: 1,
+                          deviceId: 'another-phone',
+                          code: 'OTHER-PHONE',
+                        ),
+                        remote(
+                          id: 2,
+                          deviceId: 'this-phone',
+                          code: 'THIS-PHONE',
+                        ),
+                      ]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 2,
+                deviceTotal: 1,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -3692,7 +4676,12 @@ void main() {
           backupListenable: snapshots,
           backupSnapshotProvider: () => snapshots.value,
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async {
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async {
                 remoteLoadCount++;
                 return RemoteRecordingPage(
                   data: const <RemoteRecording>[],
@@ -3762,7 +4751,12 @@ void main() {
           backupListenable: snapshots,
           backupSnapshotProvider: () => snapshots.value,
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async {
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async {
                 remoteLoadCount++;
                 return RemoteRecordingPage(
                   data: <RemoteRecording>[
@@ -3994,16 +4988,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remoteToday, remoteOld]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 2,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remoteToday, remoteOld]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 2,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -4122,16 +5120,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remoteToday, remoteYesterday]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 2,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remoteToday, remoteYesterday]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 2,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -4236,7 +5238,7 @@ void main() {
     await tester.tap(find.text('B-2222'));
     await tester.pump();
     expect(find.text('已选 3 项'), findsOneWidget);
-    await tester.tap(find.text('未识别面单'));
+    await tester.tap(find.text('20260718_120000'));
     await tester.pump();
 
     expect(find.text('已选 4 项'), findsOneWidget);
@@ -4294,7 +5296,7 @@ void main() {
     await tester.pump();
     await tester.drag(find.byType(ListView), const Offset(0, -520));
     await tester.pump();
-    await tester.tap(find.text('未识别面单'));
+    await tester.tap(find.text('20260718_120000'));
     await tester.pump();
 
     expect(find.text('已选 1 项'), findsOneWidget);
@@ -4333,6 +5335,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -4413,6 +5416,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -4425,14 +5429,18 @@ void main() {
                 );
               },
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 0,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 0,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -4522,6 +5530,7 @@ void main() {
               required page,
               required pageSize,
               keyword = '',
+              operationMode,
               DateTime? start,
               DateTime? end,
             }) async {
@@ -4591,6 +5600,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -4631,6 +5641,96 @@ void main() {
     expect(find.text('NO-1'), findsOneWidget);
   });
 
+  testWidgets('电脑重连不会把历史页拉回第一页', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final DateTime startedAt = DateTime(2026, 7, 18, 12);
+    final List<RecordingSession> all = List<RecordingSession>.generate(
+      12,
+      (int index) => _session(
+        'clip-$index',
+        'NO-${index + 1}',
+        startedAt.subtract(Duration(minutes: index)),
+        filePath: 'pubspec.yaml',
+      ),
+    );
+    final ChangeNotifier notifier = ChangeNotifier();
+    LanBackupSnapshot snapshot = LanBackupSnapshot(
+      endpoint: LanBackupEndpoint(
+        baseUri: Uri.parse('http://192.168.1.20:5280'),
+        accessKey: '',
+        computerId: 'computer-1',
+        computerName: '电脑',
+      ),
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: all,
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          backupSnapshot: snapshot,
+          backupSnapshotProvider: () => snapshot,
+          backupListenable: notifier,
+          onLoadLocalRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+                DateTime? start,
+                DateTime? end,
+              }) async {
+                final int start = (page - 1) * pageSize;
+                return LocalRecordingPage(
+                  data: start >= all.length
+                      ? const <RecordingSession>[]
+                      : all.skip(start).take(pageSize).toList(growable: false),
+                  page: page,
+                  pageSize: pageSize,
+                  total: all.length,
+                );
+              },
+          onLoadRemoteRecordings:
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => const RemoteRecordingPage.empty(),
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('recording-page-next')));
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 3 页'), findsOneWidget);
+
+    // 手动上传会顺带探测主机：连接状态会走 连接中 → 已连接，不能因此回到第一页。
+    snapshot = snapshot.copyWith(
+      connectionStatus: LanConnectionStatus.connecting,
+    );
+    notifier.notifyListeners();
+    await tester.pump();
+    snapshot = snapshot.copyWith(
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    notifier.notifyListeners();
+    await tester.pumpAndSettle();
+
+    expect(find.text('2 / 3 页'), findsOneWidget);
+    expect(find.text('NO-6'), findsOneWidget);
+  });
+
   testWidgets('长按录像行进入管理模式并选中该行', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1.0;
@@ -4660,7 +5760,11 @@ void main() {
     await tester.pump();
 
     expect(find.text('已选 1 项'), findsOneWidget);
-    expect(find.text('完成'), findsNWidgets(2));
+    expect(
+      find.byKey(const Key('exit-managing-appbar-button')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('share-selected-recordings')), findsOneWidget);
     expect(find.byType(Checkbox), findsNWidgets(2));
     await tester.tap(find.text('A-1111'));
     await tester.pump();
@@ -4693,6 +5797,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -4776,16 +5881,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remote]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remote]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -4842,16 +5951,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remote]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remote]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -4908,16 +6021,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remote]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remote]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -5018,13 +6135,13 @@ void main() {
     await tester.tap(find.byKey(const Key('manage-recordings-button')));
     await tester.pump();
     expect(find.text('全部来源'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('finish-managing-appbar-button')));
+    await tester.tap(find.byKey(const Key('exit-managing-appbar-button')));
     await tester.pump();
     expect(find.text('全部来源'), findsOneWidget);
     expect(find.text('管理'), findsOneWidget);
   });
 
-  testWidgets('管理模式全选与完成按钮位于底部操作栏上方', (WidgetTester tester) async {
+  testWidgets('管理模式底部操作栏单行承载复制、分享与删除', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -5053,8 +6170,8 @@ void main() {
     await tester.pump();
 
     expect(
-      find.descendant(of: find.byType(AppBar), matching: find.text('完成')),
-      findsOneWidget,
+      tester.widget(find.byKey(const Key('exit-managing-appbar-button'))),
+      isA<IconButton>(),
     );
     final ColorScheme colors = Theme.of(
       tester.element(find.byKey(const Key('manage-bottom-bar'))),
@@ -5068,31 +6185,77 @@ void main() {
     );
     expect(
       tester.widget(find.byKey(const Key('select-all-recordings-button'))),
-      isA<OutlinedButton>(),
+      isA<TextButton>(),
     );
-    expect(
-      tester.widget(find.byKey(const Key('finish-managing-button'))),
-      isA<FilledButton>(),
-    );
-    final double selectAllTop = tester.getTopLeft(find.text('全选本页')).dy;
-    final double finishTop = tester
-        .getTopLeft(find.byKey(const Key('finish-managing-button')))
-        .dy;
-    final double copyTop = tester.getTopLeft(find.text('复制单号')).dy;
-    final double deleteTop = tester.getTopLeft(find.text('删除')).dy;
-    expect(selectAllTop, lessThan(copyTop));
-    expect(finishTop, lessThan(copyTop));
-    expect(selectAllTop, lessThan(deleteTop));
-    expect(finishTop, lessThan(deleteTop));
+    final Finder copy = find.byKey(const Key('copy-selected-tracking-numbers'));
+    final Finder share = find.byKey(const Key('share-selected-recordings'));
+    final Finder delete = find.byKey(const Key('delete-selected-recordings'));
+    expect(copy, findsOneWidget);
+    expect(share, findsOneWidget);
+    expect(delete, findsOneWidget);
+    expect(tester.widget(copy), isA<FilledButton>());
+    expect(tester.widget(share), isA<FilledButton>());
+    expect(tester.widget(delete), isA<FilledButton>());
+    final double rowCenter = tester.getCenter(copy).dy;
+    expect(tester.getCenter(share).dy, closeTo(rowCenter, 0.01));
+    expect(tester.getCenter(delete).dy, closeTo(rowCenter, 0.01));
+    expect(tester.getCenter(copy).dx, lessThan(tester.getCenter(share).dx));
+    expect(tester.getCenter(share).dx, lessThan(tester.getCenter(delete).dx));
 
     await tester.tap(find.text('全选本页'));
     await tester.pump();
     expect(find.text('取消全选'), findsOneWidget);
     expect(find.text('已选 2 项'), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('finish-managing-button')));
+    await tester.tap(find.byKey(const Key('exit-managing-appbar-button')));
     await tester.pump();
     expect(find.text('管理'), findsOneWidget);
+  });
+
+  testWidgets('管理模式下分享入口弹出分享选项且空选择时禁用', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final DateTime startedAt = DateTime(2026, 7, 18, 12);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RecordingsScreen(
+          sessions: <RecordingSession>[
+            _session('clip-1', 'A-1111', startedAt, filePath: 'pubspec.yaml'),
+          ],
+          workMode: WorkMode.continuousScan,
+          speechEnabled: true,
+          maxVolumeEnabled: true,
+          onWorkModeChanged: (_) async {},
+          onSpeechEnabledChanged: (_) async {},
+          onMaxVolumeEnabledChanged: (_) async {},
+          onSpeechPreview: () async {},
+          onSessionUpdated: (_) async {},
+          onDeleteSessions: (_) async {},
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('manage-recordings-button')));
+    await tester.pump();
+
+    final Finder share = find.byKey(const Key('share-selected-recordings'));
+    expect(tester.widget<FilledButton>(share).onPressed, isNull);
+
+    await tester.tap(find.text('全选本页'));
+    await tester.pump();
+    expect(tester.widget<FilledButton>(share).onPressed, isNotNull);
+
+    await tester.tap(share);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('share-option-apps')), findsOneWidget);
+    expect(find.text('分享给其他应用'), findsOneWidget);
+    // 测试宿主不是 Android/iOS，相册入口按能力隐藏
+    expect(find.byKey(const Key('share-option-gallery')), findsNothing);
+
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('share-option-apps')), findsNothing);
   });
 
   testWidgets('全选本页按页叠加选择', (WidgetTester tester) async {
@@ -5121,6 +6284,7 @@ void main() {
                 required page,
                 required pageSize,
                 keyword = '',
+                operationMode,
                 DateTime? start,
                 DateTime? end,
               }) async {
@@ -5198,16 +6362,20 @@ void main() {
             connectionStatus: LanConnectionStatus.connected,
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[remote]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[remote]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -5222,7 +6390,7 @@ void main() {
     await tester.tap(find.byKey(const Key('manage-recordings-button')));
     await tester.pump();
     expect(
-      find.byKey(const Key('finish-managing-appbar-button')),
+      find.byKey(const Key('exit-managing-appbar-button')),
       findsOneWidget,
     );
   });
@@ -5289,11 +6457,11 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('manage-recordings-button')));
     await tester.pump();
-    expect(find.byKey(const Key('finish-managing-button')), findsOneWidget);
+    expect(find.byKey(const Key('share-selected-recordings')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('嵌入父页面时管理模式顶部与底部都有退出按钮', (WidgetTester tester) async {
+  testWidgets('嵌入父页面时管理模式顶部可退出且底部操作栏可见', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(800, 1600);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -5334,15 +6502,17 @@ void main() {
     await tester.tap(find.byKey(const Key('manage-recordings-button')));
     await tester.pump();
 
-    final Finder appbarFinish = find.byKey(
-      const Key('finish-managing-appbar-button'),
+    final Finder appbarExit = find.byKey(
+      const Key('exit-managing-appbar-button'),
     );
-    final Finder bottomFinish = find.byKey(const Key('finish-managing-button'));
-    expect(appbarFinish, findsOneWidget);
-    expect(bottomFinish, findsOneWidget);
-    expect(tester.getCenter(bottomFinish).dy, greaterThan(1000));
+    final Finder bottomShare = find.byKey(
+      const Key('share-selected-recordings'),
+    );
+    expect(appbarExit, findsOneWidget);
+    expect(bottomShare, findsOneWidget);
+    expect(tester.getCenter(bottomShare).dy, greaterThan(1000));
 
-    await tester.tap(appbarFinish);
+    await tester.tap(appbarExit);
     await tester.pump();
     expect(find.byKey(const Key('manage-recordings-button')), findsOneWidget);
   });
@@ -5456,6 +6626,8 @@ void main() {
     await tester.tap(find.byKey(const Key('recording-source-filter')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('本地').last);
+    await tester.pump();
+    await tester.tap(find.text('应用筛选'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('recording-source-chip')), findsNothing);
   });
@@ -5498,6 +6670,8 @@ void main() {
     await tester.tap(find.byKey(const Key('recording-source-filter')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('本地').last);
+    await tester.pump();
+    await tester.tap(find.text('应用筛选'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('recording-source-chip')), findsNothing);
   });
@@ -5540,16 +6714,20 @@ void main() {
             deviceName: '手机1',
           ),
           onLoadRemoteRecordings:
-              ({required page, required pageSize, keyword = ''}) async =>
-                  RemoteRecordingPage(
-                    data: page == 1
-                        ? <RemoteRecording>[computerRecording]
-                        : const <RemoteRecording>[],
-                    page: page,
-                    pageSize: pageSize,
-                    total: 1,
-                    deviceTotal: 0,
-                  ),
+              ({
+                required page,
+                required pageSize,
+                keyword = '',
+                operationMode,
+              }) async => RemoteRecordingPage(
+                data: page == 1
+                    ? <RemoteRecording>[computerRecording]
+                    : const <RemoteRecording>[],
+                page: page,
+                pageSize: pageSize,
+                total: 1,
+                deviceTotal: 0,
+              ),
           onWorkModeChanged: (_) async {},
           onSpeechEnabledChanged: (_) async {},
           onMaxVolumeEnabledChanged: (_) async {},
@@ -5700,7 +6878,11 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('manage-recordings-button')));
     await tester.pump();
-    expect(find.text('完成'), findsNWidgets(2));
+    expect(find.text('已选 0 项'), findsOneWidget);
+    expect(
+      find.byKey(const Key('exit-managing-appbar-button')),
+      findsOneWidget,
+    );
     expect(find.byType(Checkbox), findsNWidgets(2));
 
     await tester.binding.handlePopRoute();
@@ -5852,6 +7034,18 @@ LanBackupJobsByPaths _backupJobsForPaths({
     jobs: matchingJobs,
     missingPaths: requested.difference(foundPaths),
   );
+}
+
+/// 打开设置页里的二级页入口（录像设置 / 录像清理策略）。
+Future<void> _openSettingsEntry(WidgetTester tester, String key) async {
+  await tester.scrollUntilVisible(
+    find.byKey(Key(key)),
+    240,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(Key(key)));
+  await tester.pumpAndSettle();
 }
 
 class _FakeBackupHostDiscovery extends ChangeNotifier

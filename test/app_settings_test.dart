@@ -3,7 +3,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:packing_proof_mobile/models/backup_retention_policy.dart';
+import 'package:packing_proof_mobile/models/backup_storage_policy.dart';
 import 'package:packing_proof_mobile/models/app_settings.dart';
+import 'package:packing_proof_mobile/models/camera_capability.dart';
 import 'package:packing_proof_mobile/models/recording_video_codec.dart';
 import 'package:packing_proof_mobile/models/recording_spec.dart';
 import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
@@ -40,8 +42,15 @@ void main() {
     expect(settings.maxVolumeEnabled, isTrue);
     expect(settings.startupNoticeVersion, 0);
     expect(settings.lanBackupAutoEnabled, isTrue);
+    expect(settings.galleryAutoBackupEnabled, isFalse);
     expect(settings.unbackedRetention, UnbackedRetentionPolicy.days30);
     expect(settings.backedRetention, BackedRetentionPolicy.days7);
+    expect(settings.returnUnbackedRetention, UnbackedRetentionPolicy.days3);
+    expect(settings.returnBackedRetention, BackedRetentionPolicy.days1);
+    expect(
+      settings.storagePressurePolicy,
+      StoragePressurePolicy.preserveRecording,
+    );
     expect(settings.minimumBarcodeLength, 11);
     expect(settings.operationMode, RecordingOperationMode.shipping);
 
@@ -101,38 +110,178 @@ void main() {
     expect(persisted['recordAudioEnabled'], isFalse);
   });
 
-  test('录像降级模式默认关闭且可持久化', () async {
+  test('添加水印默认开启且可关闭并持久化', () async {
     final SessionRepository repository = testRepository(root);
 
     final AppSettings defaults = await repository.loadSettings();
-    expect(defaults.nativeRecordingFallback, isFalse);
+    expect(defaults.watermarkEnabled, isTrue);
 
-    await repository.saveNativeRecordingFallback(true);
+    await repository.saveWatermarkEnabled(false);
     final AppSettings updated = await repository.loadSettings();
-    expect(updated.nativeRecordingFallback, isTrue);
+    expect(updated.watermarkEnabled, isFalse);
 
     final Map<String, Object?> persisted = Map<String, Object?>.from(
       jsonDecode(await File('${root.path}/settings.json').readAsString())
           as Map<Object?, Object?>,
     );
-    expect(persisted['nativeRecordingFallback'], isTrue);
+    expect(persisted['watermarkEnabled'], isFalse);
   });
 
-  test('录像编码默认 H.265 且可切换持久化', () async {
+  test('自动备份到相册默认关闭且可持久化', () async {
     final SessionRepository repository = testRepository(root);
 
     final AppSettings defaults = await repository.loadSettings();
-    expect(defaults.preferredVideoCodec, RecordingVideoCodec.hevc);
+    expect(defaults.galleryAutoBackupEnabled, isFalse);
 
-    await repository.savePreferredVideoCodec(RecordingVideoCodec.h264);
+    await repository.saveGalleryAutoBackupEnabled(true);
     final AppSettings updated = await repository.loadSettings();
-    expect(updated.preferredVideoCodec, RecordingVideoCodec.h264);
+    expect(updated.galleryAutoBackupEnabled, isTrue);
 
     final Map<String, Object?> persisted = Map<String, Object?>.from(
       jsonDecode(await File('${root.path}/settings.json').readAsString())
           as Map<Object?, Object?>,
     );
-    expect(persisted['preferredVideoCodec'], 'h264');
+    expect(persisted['galleryAutoBackupEnabled'], isTrue);
+  });
+
+  test('手动输入校验开关默认开启且可持久化', () async {
+    final SessionRepository repository = testRepository(root);
+
+    expect(
+      (await repository.loadSettings()).manualTrackingValidationEnabled,
+      isTrue,
+    );
+    await repository.saveManualTrackingValidationEnabled(false);
+
+    final AppSettings updated = await repository.loadSettings();
+    expect(updated.manualTrackingValidationEnabled, isFalse);
+
+    final Map<String, Object?> persisted = Map<String, Object?>.from(
+      jsonDecode(await File('${root.path}/settings.json').readAsString())
+          as Map<Object?, Object?>,
+    );
+    expect(persisted['manualTrackingValidationEnabled'], isFalse);
+  });
+
+  test('升级后丢掉历史录像降级标记，其他未知字段照旧保留', () async {
+    await File('${root.path}/settings.json').writeAsString(
+      jsonEncode(<String, Object>{
+        'nativeRecordingFallback': true,
+        'futureOption': <String, Object>{'enabled': true},
+      }),
+    );
+    final SessionRepository repository = testRepository(root);
+
+    await repository.saveSpeechEnabled(false);
+
+    final Map<String, Object?> persisted = Map<String, Object?>.from(
+      jsonDecode(await File('${root.path}/settings.json').readAsString())
+          as Map<Object?, Object?>,
+    );
+    expect(persisted.containsKey('nativeRecordingFallback'), isFalse);
+    expect(persisted['futureOption'], <String, Object>{'enabled': true});
+  });
+
+  test('发货和退货摄像头工作模式默认扫码预览且可分别持久化', () async {
+    final SessionRepository repository = testRepository(root);
+
+    final AppSettings defaults = await repository.loadSettings();
+    expect(
+      defaults.shippingCameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+    expect(
+      defaults.returnCameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+
+    await repository.saveCameraCapabilityPreference(
+      RecordingOperationMode.shipping,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    await repository.saveCameraCapabilityPreference(
+      RecordingOperationMode.returnGoods,
+      CameraCapabilityPreference.alternating,
+    );
+
+    final AppSettings updated = await repository.loadSettings();
+    expect(
+      updated.shippingCameraCapabilityPreference,
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      updated.returnCameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+    expect(
+      updated.cameraCapabilityPreferenceFor(RecordingOperationMode.shipping),
+      CameraCapabilityPreference.encoderAnalysis,
+    );
+    expect(
+      updated.cameraCapabilityPreferenceFor(RecordingOperationMode.returnGoods),
+      CameraCapabilityPreference.alternating,
+    );
+    final Map<String, Object?> persisted = Map<String, Object?>.from(
+      jsonDecode(await File('${root.path}/settings.json').readAsString())
+          as Map<Object?, Object?>,
+    );
+    expect(persisted['shippingCameraCapabilityPreference'], 'encoder_analysis');
+    expect(persisted['returnCameraCapabilityPreference'], 'alternating');
+    expect(persisted.containsKey('cameraCapabilityPreference'), isFalse);
+  });
+
+  test('旧版单一工作模式迁移到发货和退货', () async {
+    await File('${root.path}/settings.json').writeAsString(
+      jsonEncode(<String, Object>{'cameraCapabilityPreference': 'alternating'}),
+    );
+    final SessionRepository repository = testRepository(root);
+    final AppSettings settings = await repository.loadSettings();
+
+    expect(
+      settings.shippingCameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+    expect(
+      settings.returnCameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+  });
+
+  test('存坏的工作模式值回落到默认的扫码预览', () async {
+    await File('${root.path}/settings.json').writeAsString(
+      jsonEncode(<String, Object>{
+        'shippingCameraCapabilityPreference': '来路不明',
+        'returnCameraCapabilityPreference': 'alternating',
+      }),
+    );
+    final SessionRepository repository = testRepository(root);
+    final AppSettings settings = await repository.loadSettings();
+
+    expect(
+      settings.shippingCameraCapabilityPreference,
+      CameraCapabilityPreference.full,
+    );
+    expect(
+      settings.returnCameraCapabilityPreference,
+      CameraCapabilityPreference.alternating,
+    );
+  });
+
+  test('录像编码默认 H.264 且可切换持久化', () async {
+    final SessionRepository repository = testRepository(root);
+
+    final AppSettings defaults = await repository.loadSettings();
+    expect(defaults.preferredVideoCodec, RecordingVideoCodec.h264);
+
+    await repository.savePreferredVideoCodec(RecordingVideoCodec.hevc);
+    final AppSettings updated = await repository.loadSettings();
+    expect(updated.preferredVideoCodec, RecordingVideoCodec.hevc);
+
+    final Map<String, Object?> persisted = Map<String, Object?>.from(
+      jsonDecode(await File('${root.path}/settings.json').readAsString())
+          as Map<Object?, Object?>,
+    );
+    expect(persisted['preferredVideoCodec'], 'hevc');
   });
 
   test('录像规格默认高清且 4K 可切换持久化', () async {
@@ -314,6 +463,23 @@ void main() {
     expect(settings.speechEnabled, isFalse);
   });
 
+  test('空间不足策略可持久化并默认优先继续录制', () async {
+    final SessionRepository repository = testRepository(root);
+
+    await repository.saveBackupRetention(
+      unbacked: UnbackedRetentionPolicy.days30,
+      backed: BackedRetentionPolicy.days7,
+      storagePressurePolicy: StoragePressurePolicy.preserveRecording,
+    );
+    final settings = await repository.loadSettings();
+
+    expect(
+      settings.storagePressurePolicy,
+      StoragePressurePolicy.preserveRecording,
+    );
+    expect(settings.unbackedRetention, UnbackedRetentionPolicy.days30);
+  });
+
   test('设置索引损坏且无法恢复时禁用自动录像清理', () async {
     await File('${root.path}/settings.json').writeAsString('{broken');
     final SessionRepository repository = testRepository(root);
@@ -322,5 +488,26 @@ void main() {
 
     expect(settings.unbackedRetention, UnbackedRetentionPolicy.keepForever);
     expect(settings.backedRetention, BackedRetentionPolicy.keepForever);
+  });
+
+  test('扫二维码与扫码提示音默认关闭且可持久化', () async {
+    final SessionRepository repository = testRepository(root);
+
+    final AppSettings defaults = await repository.loadSettings();
+    expect(defaults.scanQrCodes, isFalse);
+    expect(defaults.scanBeepEnabled, isFalse);
+
+    await repository.saveScanQrCodes(true);
+    await repository.saveScanBeepEnabled(true);
+
+    final AppSettings saved = await repository.loadSettings();
+    expect(saved.scanQrCodes, isTrue);
+    expect(saved.scanBeepEnabled, isTrue);
+    final Map<String, Object?> persisted = Map<String, Object?>.from(
+      jsonDecode(await File('${root.path}/settings.json').readAsString())
+          as Map<Object?, Object?>,
+    );
+    expect(persisted['scanQrCodes'], isTrue);
+    expect(persisted['scanBeepEnabled'], isTrue);
   });
 }

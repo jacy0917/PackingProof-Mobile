@@ -13,6 +13,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -36,6 +37,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
@@ -53,6 +55,12 @@ internal object ContinuousCameraInitProbeCache {
     @Volatile var inProgress = false
 }
 
+private data class PendingPreviewSuspend(
+    val result: MethodChannel.Result,
+    val session: CameraCaptureSession,
+    val camera: CameraDevice,
+)
+
 /**
  * Keeps one Camera2 session and one hardware video encoder alive while work is active.
  * Barcode boundaries only rotate the MP4 muxer, so preview and camera capture
@@ -67,11 +75,15 @@ class ContinuousSegmentCamera(
 ) {
     companion object {
         private const val ANALYSIS_INTERVAL_MS = 250L
+        private const val ANALYSIS_BOOST_INTERVAL_MS = 120L
+        private const val ANALYSIS_BOOST_HOLD_MS = 2_000L
+        private const val ANALYSIS_PERF_LOG_INTERVAL_TICKS = 40L
         private const val START_TIMEOUT_MS = 6_000L
         private const val SPLIT_TIMEOUT_MS = 3_000L
         private const val CAMERA_LOG_TAG = "PackingProof.Camera"
         private const val PREVIEW_STALL_THRESHOLD_MS = 1_500L
         private const val PREVIEW_STALL_CHECK_INTERVAL_MS = 2_000L
+        private const val PREVIEW_SUSPEND_TIMEOUT_MS = 500L
         private const val MUX_WRITE_STALL_THRESHOLD_MS = 100L
         private const val CAMERA_DISABLED_MESSAGE =
             "摄像头被系统或设备策略禁用，请检查摄像头访问开关"
@@ -173,7 +185,10 @@ class ContinuousSegmentCamera(
     internal var disposed = false
     private var initializeResult: MethodChannel.Result? = null
     private var previewResumeResult: MethodChannel.Result? = null
+    private var pendingPreviewSuspend: PendingPreviewSuspend? = null
     private var openCameraAttempts = 0
+    private var previewRecoveryAttempts = 0
+    private var previewRecoveryScheduled = false
     private var audioOutputFormat: MediaFormat? = null
 
     @Volatile internal var recordingRequested = false
@@ -185,6 +200,12 @@ class ContinuousSegmentCamera(
     private var pendingSplitPath: String? = null
     private var pendingNextTrackingNumber: String? = null
     private var activeWatermarkTrackingNumber: String = ""
+
+    /**
+     * 「添加水印」开关：相机初始化时确定，本次相机生命周期内保持不变。
+     * 关闭时预览与成片都不绘制水印，水印结论直接按已完成上报。
+     */
+    @Volatile private var liveWatermarkEnabled = true
     @Volatile private var pendingWatermarkTransitionPtsUs: Long? = null
     private val liveWatermarkSegmentState = LiveWatermarkSegmentState()
     internal val encodedWatermarkFrameTracker = EncodedWatermarkFrameTracker()
@@ -226,7 +247,13 @@ class ContinuousSegmentCamera(
         onFailure = { error ->
             muxHandler?.post {
                 if (startResult != null) {
-                    failPendingStart("audio_init", "麦克风或音频编码器启动失败")
+                    if (error is MicrophoneBusyException) {
+                        // 与 iOS 的 audio_session_unavailable 同一码：Dart 侧据此
+                        // 提示「麦克风被占用，可能正在通话」。
+                        failPendingStart("audio_session_unavailable", "麦克风被占用或不可用")
+                    } else {
+                        failPendingStart("audio_init", "麦克风或音频编码器启动失败")
+                    }
                 } else {
                     notifyNativeError("声音录制异常", error)
                 }
@@ -248,6 +275,15 @@ class ContinuousSegmentCamera(
     @Volatile private var analysisFailureCount = 0L
     @Volatile private var lastAnalysisCompletedElapsedMs = 0L
     @Volatile private var lastAnalysisFailure: String? = null
+    @Volatile private var analysisCropAttemptCount = 0L
+    @Volatile private var analysisCropDetectedCount = 0L
+    @Volatile private var analysisCropLastSummary: String? = null
+    @Volatile private var analysisBoostUntilMs = 0L
+    @Volatile private var analysisTickCount = 0L
+    @Volatile private var analysisTickTotalMs = 0L
+    @Volatile private var analysisTickMaxMs = 0L
+    @Volatile private var analysisTickOverBudgetCount = 0L
+    private val analysisPassStats = ConcurrentHashMap<String, BarcodeAnalysisPassStats>()
     @Volatile private var pairingScanEnabled = false
     @Volatile private var workScanEnabled = false
     @Volatile private var torchEnabled = false
@@ -261,6 +297,9 @@ class ContinuousSegmentCamera(
         recordingSpecName: String? = null,
         capabilityModeName: String? = null,
         recordingOrientationName: String? = null,
+        // 刻意不给默认值：这个开关以前"缺省就是开"，任何漏传参数的调用点都会
+        // 悄悄把水印打开。现在漏传直接编译不过，免得再踩。
+        watermarkEnabled: Boolean,
     ) {
         if (disposed) {
             result.error("disposed", "摄像头已经关闭", null)
@@ -281,6 +320,7 @@ class ContinuousSegmentCamera(
             "landscapeLeft", "landscapeRight" -> recordingOrientationName
             else -> "portrait"
         }
+        liveWatermarkEnabled = watermarkEnabled
         sessionConfigStage = null
         sessionConfigAttempts = 0
         workingStreamConfig = null
@@ -346,7 +386,11 @@ class ContinuousSegmentCamera(
                 return@post
             }
             if (!hasRecordingReserve(path)) {
-                replyError(result, "storage_low", "存储空间不足 2GB，无法开始录像")
+                replyError(
+                    result,
+                    "storage_low",
+                    "存储空间不足 ${reserveGigabytes()}，无法开始录像",
+                )
                 return@post
             }
             this@ContinuousSegmentCamera.recordAudio = recordAudio
@@ -366,12 +410,18 @@ class ContinuousSegmentCamera(
             liveWatermarkSegmentState.reset()
             encodedWatermarkFrameTracker.reset()
             activeWatermarkTrackingNumber = trackingNumber
-            if (cameraSurfacePipeline == CameraSurfacePipeline.GL_COMPOSITOR &&
-                cameraGlCompositor != null
+            if (LiveWatermarkActivationPolicy.useCompositorWatermark(
+                    watermarkEnabled = liveWatermarkEnabled,
+                    glPipeline = cameraSurfacePipeline == CameraSurfacePipeline.GL_COMPOSITOR,
+                    hasCompositor = cameraGlCompositor != null,
+                )
             ) {
                 cameraGlCompositor?.setWatermark(trackingNumber)
-            } else {
+            } else if (liveWatermarkEnabled) {
                 liveWatermarkSegmentState.markWatermarkFailure()
+            } else {
+                // 关闭「添加水印」：合成器不绘制水印，成片保持相机原始画面。
+                cameraGlCompositor?.clearWatermark()
             }
             cameraGlCompositor?.setEncoderEnabled(true)
             recordingVideoEncoder.setSuspended(false)
@@ -383,8 +433,8 @@ class ContinuousSegmentCamera(
                     failPendingStart("capability_unsupported", "此设备不支持持续录像")
                 }
                 CameraCapabilityMode.ENCODER_ANALYSIS -> {
-                    // 本机已保存兼容模式：直接以“编码器 + 识别”两路会话开始，
-                    // 不再先尝试三路，避免每次启动都经历停摆重试。
+                    // 用户选中了「不预览」，或者本次运行已经降级过一次：
+                    // 直接以“编码器 + 识别”两路会话开始，不再先尝试三路。
                     recreateEncoderAnalysisSession(
                         onError = { message ->
                             muxHandler?.post { failPendingStart("session_config", message) }
@@ -444,11 +494,13 @@ class ContinuousSegmentCamera(
                 return@post
             }
             if (!hasRecordingReserve(path)) {
-                replyError(result, "storage_low", "存储空间不足 2GB，无法创建下一段录像")
-                if (!storageFailureReported) {
-                    storageFailureReported = true
-                    emit("storageCritical", mapOf("message" to "存储空间不足"))
-                }
+                // 只是这一段的启动被空间拦住，录制本身还在继续：不上报 storageCritical，
+                // 由 Dart 侧先回收空间再重试；清理不出空间时监控会按策略停止录制。
+                replyError(
+                    result,
+                    "storage_low",
+                    "存储空间不足 ${reserveGigabytes()}，无法创建下一段录像",
+                )
                 return@post
             }
             ensureParent(path)
@@ -457,7 +509,9 @@ class ContinuousSegmentCamera(
             splitResult = result
             recordingMuxPipeline.beginSplit()
             val compositor = cameraGlCompositor
-            if (cameraSurfacePipeline == CameraSurfacePipeline.GL_COMPOSITOR &&
+            // 关闭「添加水印」时既不准备下一段水印，也不等关键帧。
+            if (liveWatermarkEnabled &&
+                cameraSurfacePipeline == CameraSurfacePipeline.GL_COMPOSITOR &&
                 compositor != null
             ) {
                 compositor.prepareWatermarkTransition(
@@ -487,7 +541,9 @@ class ContinuousSegmentCamera(
                     splitResult = null
                     liveWatermarkSegmentState.markWatermarkFailure()
                     encodedWatermarkFrameTracker.reset()
-                    cameraGlCompositor?.setWatermark(activeWatermarkTrackingNumber)
+                    if (liveWatermarkEnabled) {
+                        cameraGlCompositor?.setWatermark(activeWatermarkTrackingNumber)
+                    }
                     replyError(result, "split_timeout", "等待关键帧超时，当前录像仍在继续")
                 }
             }, SPLIT_TIMEOUT_MS)
@@ -531,15 +587,15 @@ class ContinuousSegmentCamera(
         }
     }
 
-    fun canSwitchNow(): Boolean = initialized &&
-        canSwitchCamera &&
-        !recordingRequested &&
-        !recordingActive &&
-        startResult == null &&
-        stopResult == null &&
-        splitResult == null &&
-        !pairingScanEnabled &&
-        !workScanEnabled
+    fun canSwitchNow(): Boolean = CameraSwitchResourcePolicy.canSwitch(
+        initialized = initialized,
+        canSwitchCamera = canSwitchCamera,
+        recordingRequested = recordingRequested,
+        recordingActive = recordingActive,
+        segmentOperationPending = startResult != null ||
+            stopResult != null || splitResult != null,
+        pairingScanEnabled = pairingScanEnabled,
+    )
 
     fun currentLensFacing(): Int = selectedLensFacing
 
@@ -580,6 +636,11 @@ class ContinuousSegmentCamera(
             cameraDevice = null
             analysisReader?.close()
             analysisReader = null
+            // 关闭 Camera2 可能让最后一帧的识别任务永远不返回：作废这一代
+            // 结果，否则扫描器会卡在 busy，旧镜头的码也可能串进新会话。
+            analysisGeneration++
+            scannerBusy = false
+            lastAnalysisElapsedMs = 0L
             resetStallRecovery()
             sessionHasPreview = false
             sessionHasEncoder = false
@@ -644,21 +705,9 @@ class ContinuousSegmentCamera(
         Log.i(CAMERA_LOG_TAG, "capabilityMode=${capabilityMode.name.lowercase()}")
     }
 
-    /**
-     * 当前实际使用的录像模式：UNVERIFIED 或 FULL 发生运行时停摆降级时，
-     * 当前工作会话临时按 ENCODER_ANALYSIS 运行，但持久结论不被改写。
-     */
-    private fun effectiveRecordingMode(): CameraCapabilityMode =
-        if (sessionFallbackEncoderAnalysis &&
-            capabilityMode in setOf(
-                CameraCapabilityMode.FULL,
-                CameraCapabilityMode.UNVERIFIED,
-            )
-        ) {
-            CameraCapabilityMode.ENCODER_ANALYSIS
-        } else {
-            capabilityMode
-        }
+    private fun effectiveRecordingMode() = CameraCapabilityRuntimePolicy.effectiveRecordingMode(
+        capabilityMode, sessionFallbackEncoderAnalysis,
+    )
 
     fun listCameras(): List<Map<String, Any?>> {
         val cached = cachedBackLenses
@@ -683,6 +732,11 @@ class ContinuousSegmentCamera(
         probeInProgress = false
         initializeResult?.let { replyError(it, "disposed", "摄像头初始化已取消") }
         previewResumeResult?.let { replyError(it, "disposed", "摄像头恢复已取消") }
+        val pendingSuspend = pendingPreviewSuspend
+        pendingPreviewSuspend = null
+        pendingSuspend?.result?.let {
+            replyError(it, "disposed", "摄像头暂停已取消")
+        }
         startResult?.let { replyError(it, "disposed", "录像启动已取消") }
         splitResult?.let { replyError(it, "disposed", "录像分段已取消") }
         stopResult?.let { replyError(it, "disposed", "录像保存已取消") }
@@ -713,6 +767,9 @@ class ContinuousSegmentCamera(
             finishCleanup()
         } else finishCleanup()
         if (activeCameraHandler != null) activeCameraHandler.post {
+            cameraHandler?.removeCallbacks(previewSuspendTimeout)
+            pendingSuspend?.session?.close()
+            pendingSuspend?.camera?.close()
             scannerBusy = false
             workScanEnabled = false
             pairingScanEnabled = false
@@ -796,6 +853,8 @@ class ContinuousSegmentCamera(
                         openCameraAttempts < CameraOpenRetryPolicy.MAX_ATTEMPTS
                     ) {
                         retryCameraOpen()
+                    } else if (recoverActivePreviewAfterCameraError("disconnected")) {
+                        return
                     } else {
                         failInitialization("camera_disconnected", "摄像头连接已断开", null)
                     }
@@ -808,6 +867,11 @@ class ContinuousSegmentCamera(
                         openCameraAttempts < CameraOpenRetryPolicy.MAX_ATTEMPTS
                     ) {
                         retryCameraOpen()
+                    } else if (
+                        CameraOpenRetryPolicy.isTransientStateError(error) &&
+                        recoverActivePreviewAfterCameraError("device_error_$error")
+                    ) {
+                        return
                     } else {
                         failInitialization(
                             "camera_error",
@@ -848,6 +912,44 @@ class ContinuousSegmentCamera(
             camera.close()
         } catch (_: Throwable) {
         }
+    }
+
+    private fun recoverActivePreviewAfterCameraError(reason: String): Boolean {
+        if (previewRecoveryScheduled) return true
+        if (!CameraOpenRetryPolicy.shouldRestartActivePreview(
+                previewActive = previewActive,
+                recording = recordingRequested || recordingActive,
+                restartAttempts = previewRecoveryAttempts,
+            )
+        ) {
+            return false
+        }
+        val attempt = previewRecoveryAttempts
+        previewRecoveryAttempts++
+        previewRecoveryScheduled = true
+        initialized = false
+        cameraHandler?.removeCallbacks(previewStallCheck)
+        Log.w(
+            CAMERA_LOG_TAG,
+            "preview recovery restarting camera reason=$reason attempt=${attempt + 1}",
+        )
+        closeCameraResourcesForRetry()
+        cameraHandler?.postDelayed(
+            {
+                previewRecoveryScheduled = false
+                if (disposed || !previewActive || recordingRequested || recordingActive) {
+                    return@postDelayed
+                }
+                openCameraAttempts = 0
+                Log.i(
+                    CAMERA_LOG_TAG,
+                    "preview recovery reopening camera reason=$reason",
+                )
+                openCamera()
+            },
+            CameraOpenRetryPolicy.retryDelayMs(attempt),
+        )
+        return true
     }
 
     private fun retryCameraOpen() {
@@ -907,6 +1009,11 @@ class ContinuousSegmentCamera(
         val analysisSizes = configuration.getOutputSizes(ImageFormat.YUV_420_888)
             ?.toList()
             .orEmpty()
+        Log.i(
+            CAMERA_LOG_TAG,
+            "analysis yuv sizes cameraId=$cameraId " +
+                analysisSizes.joinToString(",") { "${it.width}x${it.height}" },
+        )
         val availableFpsRanges = characteristics
             .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.toList()
@@ -939,7 +1046,7 @@ class ContinuousSegmentCamera(
             videoSizes.map { StreamSize(it.width, it.height) },
         ).map { Size(it.width, it.height) }
         analysisCandidates = streamConfigPolicy.analysisCandidates(
-            analysisSizes.map { StreamSize(it.width, it.height) },
+            analysisSizes.map { StreamSize(it.width, it.height) }, lensZoomRatio = selectedZoomRatio,
         ).map { Size(it.width, it.height) }
         videoSize = videoCandidates.first()
         analysisSize = analysisCandidates.first()
@@ -956,6 +1063,7 @@ class ContinuousSegmentCamera(
             candidates = candidates,
             onConfigured = { session ->
                 captureSession = session
+                previewRecoveryAttempts = 0
                 try {
                     if (!previewActive) {
                         initialized = true
@@ -1039,6 +1147,12 @@ class ContinuousSegmentCamera(
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         onConfigureFailed()
+                    }
+
+                    override fun onReady(session: CameraCaptureSession) {
+                        if (pendingPreviewSuspend?.session === session) {
+                            finishPreviewSuspend("ready")
+                        }
                     }
                 },
                 cameraHandler,
@@ -1320,7 +1434,8 @@ class ContinuousSegmentCamera(
             }
             // 预览与编码共用同一个 GL 水印渲染器。空闲时只显示时间，
             // 开始录像后在同一图层加入面单号，避免 Flutter/原生两套水印跳变。
-            compositor.setWatermark("")
+            // 关闭「添加水印」时合成器保持无水印状态。
+            applyIdleWatermark()
             compositor.setEncoderEnabled(recordingRequested || recordingActive)
             Log.i(
                 CAMERA_LOG_TAG,
@@ -1348,6 +1463,9 @@ class ContinuousSegmentCamera(
             includeAnalysis = includeAnalysis,
         )
         cameraGlCompositor?.setEncoderEnabled(topology.compositorEncoderEnabled)
+        CameraPreviewOutputPolicy.apply(
+            cameraGlCompositor, recordingRequested || recordingActive, effectiveRecordingMode(),
+        )
         return buildList {
             if (topology.cameraUsesFrameSurface) compositorInputSurface?.let(::add)
             if (topology.cameraUsesPreviewSurface) previewSurface?.let(::add)
@@ -1453,14 +1571,25 @@ class ContinuousSegmentCamera(
     }
 
     private fun analyzeImage(reader: ImageReader) {
-        val image = reader.acquireLatestImage() ?: return
+        // 上一帧仍由 ML Kit 持有时继续取帧，会让 Android 8.x 的
+        // ImageReader 超过 maxImages 并在相机回调线程抛异常，直接杀进程。
+        if (!shouldAcquireBarcodeImage(scannerBusy, previewActive)) return
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (error: IllegalStateException) {
+            analysisFailureCount++
+            lastAnalysisFailure =
+                "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
+            Log.w(CAMERA_LOG_TAG, "analysis image acquisition failed", error)
+            null
+        } ?: return
         if (!shouldAnalyzeBarcodeFrame(
                 previewActive = previewActive,
                 pairingScanEnabled = pairingScanEnabled,
                 workScanEnabled = workScanEnabled,
                 scannerBusy = scannerBusy,
                 elapsedSinceLastAnalysisMs = SystemClock.elapsedRealtime() - lastAnalysisElapsedMs,
-                analysisIntervalMs = ANALYSIS_INTERVAL_MS,
+                analysisIntervalMs = currentAnalysisIntervalMs(),
             )
         ) {
             image.close()
@@ -1470,55 +1599,228 @@ class ContinuousSegmentCamera(
         val generation = analysisGeneration
         lastAnalysisElapsedMs = SystemClock.elapsedRealtime()
         analysisStartedCount++
-        try {
-            val input = InputImage.fromMediaImage(image, sensorOrientation)
-            barcodeScanner.process(input)
-                .addOnSuccessListener { barcodes ->
-                    if (!shouldAcceptBarcodeAnalysisResult(
-                            resultGeneration = generation,
-                            activeGeneration = analysisGeneration,
-                            previewActive = previewActive,
-                        )
-                    ) {
-                        return@addOnSuccessListener
-                    }
-                    recordAnalysisResult(barcodes.size)
-                    val detectedAtMs = System.currentTimeMillis()
-                    val values = barcodes.mapNotNull { barcode ->
-                        val raw = barcode.rawValue?.trim().orEmpty()
-                        if (raw.isEmpty()) null else mapOf(
-                            "value" to raw,
-                            "area" to ((barcode.boundingBox ?: Rect()).let { it.width().toLong() * it.height() }),
-                            "format" to barcodeFormatName(barcode.format),
-                            "detectedAtMs" to detectedAtMs,
-                        )
-                    }
-                    emit("barcodeFrame", values)
-                }
-                .addOnFailureListener { error ->
-                    if (!shouldAcceptBarcodeAnalysisResult(
-                            resultGeneration = generation,
-                            activeGeneration = analysisGeneration,
-                            previewActive = previewActive,
-                        )
-                    ) {
-                        return@addOnFailureListener
-                    }
-                    recordAnalysisResult(0, error)
-                    emit("barcodeFrame", emptyList<Any>())
-                }
-                .addOnCompleteListener {
-                    cameraHandler?.post {
-                        image.close()
-                        if (generation == analysisGeneration) {
-                            scannerBusy = false
-                        }
-                    }
-                }
+        runBarcodeAnalysisPass(
+            image = image,
+            generation = generation,
+            startedAtMs = SystemClock.elapsedRealtime(),
+            passes = BarcodeAnalysisPassPolicy.passesForLens(selectedZoomRatio),
+            passIndex = 0,
+            trace = BarcodeAnalysisTrace(),
+        )
+    }
+
+    private fun currentAnalysisIntervalMs(): Long =
+        BarcodeAnalysisPassPolicy.analysisIntervalMs(
+            boosted = SystemClock.elapsedRealtime() < analysisBoostUntilMs,
+            standardMs = ANALYSIS_INTERVAL_MS,
+            boostMs = ANALYSIS_BOOST_INTERVAL_MS,
+        )
+
+    private class BarcodeAnalysisTrace {
+        val summary = mutableListOf<String>()
+        var fallbackBarcodes: List<Barcode>? = null
+    }
+
+    private class BarcodeAnalysisPassStats {
+        @Volatile var attempts = 0L
+        @Volatile var hits = 0L
+        @Volatile var totalMs = 0L
+        @Volatile var maxMs = 0L
+    }
+
+    /**
+     * 超广角识别实验：整帧失败后按策略依次尝试中心裁剪通道。
+     * 所有通道共用同一帧，`scannerBusy` 在整个链路完成前保持占用。
+     */
+    private fun runBarcodeAnalysisPass(
+        image: Image,
+        generation: Long,
+        startedAtMs: Long,
+        passes: List<BarcodeAnalysisPass>,
+        passIndex: Int,
+        trace: BarcodeAnalysisTrace,
+    ) {
+        val pass = passes[passIndex]
+        val input = try {
+            buildAnalysisInput(image, pass)
         } catch (error: Throwable) {
-            recordAnalysisResult(0, error)
-            image.close()
-            scannerBusy = false
+            Log.w(CAMERA_LOG_TAG, "${pass.label} 识别输入构建失败", error)
+            completeBarcodeAnalysis(
+                image,
+                generation,
+                startedAtMs,
+                trace.fallbackBarcodes ?: emptyList(),
+                trace.summary,
+                error,
+            )
+            return
+        }
+        if (input == null) {
+            trace.summary += "${pass.label}=unavailable"
+            completeBarcodeAnalysis(
+                image = image,
+                generation = generation,
+                startedAtMs = startedAtMs,
+                barcodes = trace.fallbackBarcodes ?: emptyList(),
+                summary = trace.summary,
+                error = IllegalStateException("${pass.label} 识别输入不可用"),
+            )
+            return
+        }
+        if (pass.cropScale != null) analysisCropAttemptCount++
+        val passStartedAtMs = SystemClock.elapsedRealtime()
+        barcodeScanner.process(input)
+            .addOnSuccessListener { barcodes ->
+                val elapsedMs = SystemClock.elapsedRealtime() - passStartedAtMs
+                trace.summary += "${pass.label}=${barcodes.size}/${elapsedMs}ms"
+                val foundPreferred = barcodes.any {
+                    BarcodeAnalysisFormatPolicy.isPreferredFormat(
+                        barcodeFormatName(it.format),
+                    )
+                }
+                if (pass.cropScale != null && foundPreferred) {
+                    analysisCropDetectedCount++
+                }
+                recordPassPerformance(pass, elapsedMs, foundPreferred)
+                if (!foundPreferred && barcodes.isNotEmpty() && trace.fallbackBarcodes == null) {
+                    trace.fallbackBarcodes = barcodes
+                }
+                val canContinue = BarcodeAnalysisPassPolicy.shouldRunNextPass(
+                    passIndex = passIndex,
+                    passCount = passes.size,
+                    foundPreferredBarcode = foundPreferred,
+                ) && generation == analysisGeneration
+                if (canContinue) {
+                    val handler = cameraHandler
+                    val posted = handler != null && handler.post {
+                        runBarcodeAnalysisPass(
+                            image = image,
+                            generation = generation,
+                            startedAtMs = startedAtMs,
+                            passes = passes,
+                            passIndex = passIndex + 1,
+                            trace = trace,
+                        )
+                    }
+                    if (!posted) {
+                        completeBarcodeAnalysis(
+                            image,
+                            generation,
+                            startedAtMs,
+                            trace.fallbackBarcodes ?: emptyList(),
+                            trace.summary,
+                        )
+                    }
+                } else {
+                    val finalBarcodes = if (foundPreferred) {
+                        barcodes
+                    } else {
+                        trace.fallbackBarcodes ?: barcodes
+                    }
+                    completeBarcodeAnalysis(
+                        image,
+                        generation,
+                        startedAtMs,
+                        finalBarcodes,
+                        trace.summary,
+                    )
+                }
+            }
+            .addOnFailureListener { error ->
+                trace.summary += "${pass.label}=error:${error.javaClass.simpleName}"
+                recordPassPerformance(
+                    pass = pass,
+                    elapsedMs = SystemClock.elapsedRealtime() - passStartedAtMs,
+                    foundPreferred = false,
+                )
+                completeBarcodeAnalysis(
+                    image,
+                    generation,
+                    startedAtMs,
+                    trace.fallbackBarcodes ?: emptyList(),
+                    trace.summary,
+                    error,
+                )
+            }
+    }
+
+    private fun buildAnalysisInput(image: Image, pass: BarcodeAnalysisPass): InputImage? {
+        val scale = pass.cropScale
+            ?: return InputImage.fromMediaImage(image, sensorOrientation)
+        val planes = image.planes
+        if (planes.size < 3) return null
+        val cropped = cropYuv420CenterToNv21(
+            y = YuvPlane(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride),
+            u = YuvPlane(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride),
+            v = YuvPlane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride),
+            width = image.width,
+            height = image.height,
+            scale = scale,
+        ) ?: return null
+        return InputImage.fromByteArray(
+            cropped.bytes,
+            cropped.width,
+            cropped.height,
+            sensorOrientation,
+            ImageFormat.NV21,
+        )
+    }
+
+    private fun completeBarcodeAnalysis(
+        image: Image,
+        generation: Long,
+        startedAtMs: Long,
+        barcodes: List<Barcode>,
+        summary: List<String>,
+        error: Throwable? = null,
+    ) {
+        try {
+            val accepted = shouldAcceptBarcodeAnalysisResult(
+                resultGeneration = generation,
+                activeGeneration = analysisGeneration,
+                previewActive = previewActive,
+            )
+            if (accepted) {
+                recordAnalysisResult(if (error == null) barcodes.size else 0, error)
+                val detectedAtMs = System.currentTimeMillis()
+                val values = barcodes.mapNotNull { barcode ->
+                    val raw = barcode.rawValue?.trim().orEmpty()
+                    if (raw.isEmpty()) null else mapOf(
+                        "value" to raw,
+                        "area" to ((barcode.boundingBox ?: Rect()).let { it.width().toLong() * it.height() }),
+                        "format" to barcodeFormatName(barcode.format),
+                        "detectedAtMs" to detectedAtMs,
+                    )
+                }
+                emit("barcodeFrame", values)
+                if (barcodes.isNotEmpty()) {
+                    Log.i(
+                        CAMERA_LOG_TAG,
+                        "barcode analysis hit lens=$selectedZoomRatio " +
+                            "analysis=${analysisSize.width}x${analysisSize.height} " +
+                            "passes=${summary.joinToString(" ")} " +
+                            "totalMs=${SystemClock.elapsedRealtime() - startedAtMs}",
+                    )
+                }
+            }
+        } finally {
+            val totalMs = SystemClock.elapsedRealtime() - startedAtMs
+            analysisTickCount++
+            analysisTickTotalMs += totalMs
+            if (totalMs > analysisTickMaxMs) analysisTickMaxMs = totalMs
+            if (totalMs > currentAnalysisIntervalMs()) analysisTickOverBudgetCount++
+            if (analysisTickCount % ANALYSIS_PERF_LOG_INTERVAL_TICKS == 0L) {
+                Log.i(CAMERA_LOG_TAG, "analysis perf ${analysisPerformanceLog()}")
+            }
+            if (summary.any { it.startsWith("crop") }) {
+                analysisCropLastSummary = summary.joinToString(" ")
+            }
+            cameraHandler?.post {
+                image.close()
+                if (generation == analysisGeneration) {
+                    scannerBusy = false
+                }
+            }
         }
     }
 
@@ -1531,6 +1833,45 @@ class ContinuousSegmentCamera(
             lastAnalysisFailure = "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
         }
     }
+
+    private fun recordPassPerformance(
+        pass: BarcodeAnalysisPass,
+        elapsedMs: Long,
+        foundPreferred: Boolean,
+    ) {
+        val stats = analysisPassStats.getOrPut(pass.label) { BarcodeAnalysisPassStats() }
+        stats.attempts++
+        stats.totalMs += elapsedMs
+        if (elapsedMs > stats.maxMs) stats.maxMs = elapsedMs
+        if (foundPreferred) stats.hits++
+    }
+
+    private fun analysisPerformanceLog(): String {
+        val ticks = analysisTickCount
+        val averageMs = if (ticks > 0) analysisTickTotalMs / ticks else 0L
+        val passSummary = analysisPassStats.entries
+            .sortedBy { it.key }
+            .joinToString(" ") { (label, stats) ->
+                val passAverage = if (stats.attempts > 0) stats.totalMs / stats.attempts else 0L
+                "$label=${stats.attempts} avg=${passAverage}ms max=${stats.maxMs}ms hit=${stats.hits}"
+            }
+        return "ticks=$ticks avgMs=$averageMs maxMs=$analysisTickMaxMs " +
+            "overBudget=$analysisTickOverBudgetCount $passSummary"
+    }
+
+    private fun analysisPassStatsSnapshot(): List<Map<String, Any?>> =
+        analysisPassStats.entries
+            .sortedBy { it.key }
+            .map { (label, stats) ->
+                val averageMs = if (stats.attempts > 0) stats.totalMs / stats.attempts else 0L
+                mapOf(
+                    "label" to label,
+                    "attempts" to stats.attempts,
+                    "hits" to stats.hits,
+                    "averageMs" to averageMs,
+                    "maxMs" to stats.maxMs,
+                )
+            }
 
     private fun refreshCaptureRequest() {
         cameraHandler?.post {
@@ -1636,6 +1977,14 @@ class ContinuousSegmentCamera(
                     stallRecoveryBaseCaptureMs = lastCaptureStartedAtMs
                     Log.w(CAMERA_LOG_TAG, "preview recovery stage=recreate session")
                     recreateCaptureSession()
+                }
+            }
+            PreviewStallRecoveryAction.RESTART_CAMERA -> {
+                if (lastCaptureStartedAtMs == stallRecoveryBaseCaptureMs) {
+                    stallRecoveryStage = 3
+                    stallRecoveryBaseCaptureMs = lastCaptureStartedAtMs
+                    Log.w(CAMERA_LOG_TAG, "preview recovery stage=restart camera")
+                    recoverActivePreviewAfterCameraError("preview_stall")
                 }
             }
             PreviewStallRecoveryAction.LOG_FAILURE -> {
@@ -1767,7 +2116,7 @@ class ContinuousSegmentCamera(
 
     /**
      * 重建为“编码器 + 识别”两路会话：录像与条码识别继续工作，预览画面暂停。
-     * 用于启动阶段三路停摆后的自动降级，以及已保存兼容模式的直接开始。
+     * 用于启动阶段三路停摆后的自动降级，以及用户选择的「不预览」模式。
      */
     private fun recreateEncoderAnalysisSession(
         onConfigured: (() -> Unit)? = null,
@@ -1958,6 +2307,9 @@ class ContinuousSegmentCamera(
             includeAnalysis = targets.includeAnalysis && sessionHasAnalysis,
         )
         cameraGlCompositor?.setEncoderEnabled(topology.compositorEncoderEnabled)
+        CameraPreviewOutputPolicy.apply(
+            cameraGlCompositor, recordingRequested || recordingActive, effectiveRecordingMode(),
+        )
         val request = camera.createCaptureRequest(
             if (targets.includeEncoder) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW,
         ).apply {
@@ -2005,6 +2357,37 @@ class ContinuousSegmentCamera(
         refreshCaptureRequest()
     }
 
+    fun setAnalysisBoost(active: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val wasBoosted = now < analysisBoostUntilMs
+        analysisBoostUntilMs = if (active) now + ANALYSIS_BOOST_HOLD_MS else 0L
+        if (wasBoosted != active) {
+            Log.i(CAMERA_LOG_TAG, "analysisBoost=$active")
+        }
+    }
+
+    private val previewSuspendTimeout = Runnable {
+        finishPreviewSuspend("timeout")
+    }
+
+    private fun finishPreviewSuspend(reason: String) {
+        val pending = pendingPreviewSuspend ?: return
+        pendingPreviewSuspend = null
+        cameraHandler?.removeCallbacks(previewSuspendTimeout)
+        // 等最后一次重复请求真正退出后再关闭会话，避免旧 HAL 在请求线程
+        // 仍提交时被强制 flush，并在 Camera2 回调线程触发设备错误。
+        pending.session.close()
+        pending.camera.close()
+        // 部分厂商的 SurfaceTexture producer 断开后不会重新触发帧监听，
+        // 继续复用旧 GL 合成器会出现相机仍在采集但预览停在最后一帧。
+        releaseCameraGlCompositor()
+        Log.i(
+            CAMERA_LOG_TAG,
+            "previewActive=false camera suspended trigger=$reason",
+        )
+        replySuccess(pending.result, null)
+    }
+
     fun setPreviewActive(active: Boolean, result: MethodChannel.Result) {
         val handler = cameraHandler
         if (disposed || handler == null) {
@@ -2018,6 +2401,7 @@ class ContinuousSegmentCamera(
             }
             if (!active) {
                 previewActive = false
+                previewRecoveryAttempts = 0
                 // Closing Camera2 can leave the ML Kit task for the last frame
                 // unresolved. Invalidate that task so it cannot permanently keep
                 // the next camera session in the busy state or emit a stale code.
@@ -2030,22 +2414,41 @@ class ContinuousSegmentCamera(
                 previewResumeResult = null
                 initialized = false
                 cameraHandler?.removeCallbacks(previewStallCheck)
-                try {
-                    captureSession?.stopRepeating()
-                    captureSession?.abortCaptures()
-                } catch (_: Throwable) {
-                }
-                captureSession?.close()
+                val session = captureSession
+                val camera = cameraDevice
                 captureSession = null
+                cameraDevice = null
                 sessionHasPreview = false
                 sessionHasEncoder = false
                 sessionHasAnalysis = false
-                cameraDevice?.close()
-                cameraDevice = null
+                try {
+                    session?.stopRepeating()
+                } catch (error: Throwable) {
+                    Log.w(
+                        CAMERA_LOG_TAG,
+                        "stop repeating failed while suspending preview",
+                        error,
+                    )
+                }
                 lastCaptureStartedAtMs = 0L
                 lastCaptureCompletedAtMs = 0L
                 stallActive = false
                 resetStallRecovery()
+                if (session != null && camera != null) {
+                    pendingPreviewSuspend = PendingPreviewSuspend(
+                        result = result,
+                        session = session,
+                        camera = camera,
+                    )
+                    handler.postDelayed(
+                        previewSuspendTimeout,
+                        PREVIEW_SUSPEND_TIMEOUT_MS,
+                    )
+                    return@post
+                }
+                session?.close()
+                camera?.close()
+                releaseCameraGlCompositor()
                 Log.i(CAMERA_LOG_TAG, "previewActive=false camera suspended")
                 replySuccess(result, null)
                 return@post
@@ -2220,7 +2623,9 @@ class ContinuousSegmentCamera(
             pendingWatermarkTransitionPtsUs = null
             liveWatermarkSegmentState.markWatermarkFailure()
             encodedWatermarkFrameTracker.reset()
-            cameraGlCompositor?.setWatermark(activeWatermarkTrackingNumber)
+            if (liveWatermarkEnabled) {
+                cameraGlCompositor?.setWatermark(activeWatermarkTrackingNumber)
+            }
             replyError(result, "split_failed", "录像分段保存失败")
             notifyNativeError("录像分段保存失败", error)
         }
@@ -2245,10 +2650,27 @@ class ContinuousSegmentCamera(
     }
 
     private fun liveWatermarkDispositionWire(): String =
-        when (liveWatermarkSegmentState.disposition()) {
+        when (
+            LiveWatermarkActivationPolicy.effectiveDisposition(
+                watermarkEnabled = liveWatermarkEnabled,
+                disposition = liveWatermarkSegmentState.disposition(),
+            )
+        ) {
             LiveWatermarkSegmentDisposition.COMPLETED -> "completed"
             LiveWatermarkSegmentDisposition.FAILED_PARTIAL -> "failedPartial"
         }
+
+    /**
+     * 回到空闲预览的水印状态：开关开着只显示时间，关掉就必须彻底清空。
+     * 结束工作/会话重建都走这里 —— 以前这里无条件贴时间戳，关掉的水印会在
+     * 预览里重新冒出来（成片反而是干净的）。
+     */
+    private fun applyIdleWatermark() {
+        when (LiveWatermarkActivationPolicy.idleAction(liveWatermarkEnabled)) {
+            LiveWatermarkIdleAction.SHOW_TIMESTAMP -> cameraGlCompositor?.setWatermark("")
+            LiveWatermarkIdleAction.CLEAR -> cameraGlCompositor?.clearWatermark()
+        }
+    }
 
     private fun finishStop() {
         val result = stopResult ?: return
@@ -2257,7 +2679,7 @@ class ContinuousSegmentCamera(
             val watermarkDisposition = liveWatermarkDispositionWire()
             encodedWatermarkFrameTracker.reset()
             cameraGlCompositor?.setEncoderEnabled(false)
-            cameraGlCompositor?.setWatermark("")
+            applyIdleWatermark()
             activeWatermarkTrackingNumber = ""
             recordingVideoEncoder.setSuspended(true)
             stopResult = null
@@ -2278,7 +2700,7 @@ class ContinuousSegmentCamera(
             stopResult = null
             pendingNextTrackingNumber = null
             cameraGlCompositor?.setEncoderEnabled(false)
-            cameraGlCompositor?.setWatermark("")
+            applyIdleWatermark()
             activeWatermarkTrackingNumber = ""
             replyError(result, "muxer_stop", "录像文件保存失败")
             notifyNativeError("录像文件保存失败", error)
@@ -2379,6 +2801,9 @@ class ContinuousSegmentCamera(
                 CameraAnalysisDiagnostics(
                     analysisStartedCount, analysisCompletedCount, analysisDetectedCount,
                     analysisFailureCount, lastAnalysisCompletedElapsedMs, lastAnalysisFailure,
+                    analysisCropAttemptCount, analysisCropDetectedCount, analysisCropLastSummary,
+                    analysisTickCount, analysisTickTotalMs, analysisTickMaxMs,
+                    analysisTickOverBudgetCount, analysisPassStatsSnapshot(),
                 ),
                 CameraSwitchAndFrameDiagnostics(
                     switchCount, lastSwitchDurationMs, lastSwitchRestartedEncoder,
@@ -2432,7 +2857,7 @@ class ContinuousSegmentCamera(
         val availableBytes = runCatching {
             StatFs(activity.filesDir.path).availableBytes
         }.getOrDefault(Long.MAX_VALUE)
-        if (availableBytes < RecordingStoragePolicy.MINIMUM_BYTES) {
+        if (availableBytes < BackupStoragePolicyStore.current(activity).minimumBytes) {
             if (!storageFailureReported) {
                 storageFailureReported = true
                 emit(
@@ -2467,8 +2892,13 @@ class ContinuousSegmentCamera(
 
     private fun hasRecordingReserve(path: String): Boolean = runCatching {
         val parent = File(path).parentFile ?: activity.filesDir
-        StatFs(parent.path).availableBytes >= RecordingStoragePolicy.MINIMUM_BYTES
+        StatFs(parent.path).availableBytes >=
+            BackupStoragePolicyStore.current(activity).minimumBytes
     }.getOrDefault(false)
+
+    /// 保留空间文案跟随 Dart 下发的策略，不再写死 2GB。
+    private fun reserveGigabytes(): String =
+        "${BackupStoragePolicyStore.current(activity).minimumBytes / (1024L * 1024 * 1024)}GB"
 
     internal fun replySuccess(result: MethodChannel.Result, value: Any?) {
         mainHandler.post { result.success(value) }
@@ -2478,39 +2908,4 @@ class ContinuousSegmentCamera(
         mainHandler.post { result.error(code, message, null) }
     }
 
-}
-
-internal fun shouldAnalyzeBarcodeFrame(
-    previewActive: Boolean,
-    pairingScanEnabled: Boolean,
-    workScanEnabled: Boolean,
-    scannerBusy: Boolean,
-    elapsedSinceLastAnalysisMs: Long,
-    analysisIntervalMs: Long,
-): Boolean = previewActive &&
-    (pairingScanEnabled || workScanEnabled) &&
-    !scannerBusy &&
-    elapsedSinceLastAnalysisMs >= analysisIntervalMs
-
-internal fun shouldAcceptBarcodeAnalysisResult(
-    resultGeneration: Long,
-    activeGeneration: Long,
-    previewActive: Boolean,
-): Boolean = previewActive && resultGeneration == activeGeneration
-
-internal fun barcodeFormatName(format: Int): String? = when (format) {
-    Barcode.FORMAT_EAN_13 -> "ean13"
-    Barcode.FORMAT_EAN_8 -> "ean8"
-    Barcode.FORMAT_UPC_A -> "upca"
-    Barcode.FORMAT_UPC_E -> "upce"
-    Barcode.FORMAT_ITF -> "itf"
-    Barcode.FORMAT_CODE_128 -> "code128"
-    Barcode.FORMAT_CODE_39 -> "code39"
-    Barcode.FORMAT_CODE_93 -> "code93"
-    Barcode.FORMAT_CODABAR -> "codabar"
-    Barcode.FORMAT_QR_CODE -> "qr"
-    Barcode.FORMAT_DATA_MATRIX -> "dataMatrix"
-    Barcode.FORMAT_PDF417 -> "pdf417"
-    Barcode.FORMAT_AZTEC -> "aztec"
-    else -> null
 }

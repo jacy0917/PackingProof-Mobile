@@ -18,14 +18,11 @@ void trimRecordingHistoryPageCache<T>(
 }) {
   assert(currentDataPage >= 1);
   assert(radius >= 0);
-  final int firstRetainedPage = (currentDataPage - radius).clamp(
-    1,
-    currentDataPage,
-  );
+  // 只回收比当前页更旧的页。当前页之前的页必须整段保留：历史列表是按
+  // 「已加载页」拼出来的，丢了前面的页，后面的页码就会整体前移，
+  // 于是同一个页码在来回翻页后显示的是另一批录像（勾选状态随之丢失）。
   final int lastRetainedPage = currentDataPage + radius;
-  pages.removeWhere(
-    (int page, T _) => page < firstRetainedPage || page > lastRetainedPage,
-  );
+  pages.removeWhere((int page, T _) => page > lastRetainedPage);
 }
 
 int estimateRecordingHistoryCount({
@@ -37,6 +34,9 @@ int estimateRecordingHistoryCount({
 }) => switch (sourceFilter.kind) {
   RecordingSourceFilterKind.local => localCount,
   RecordingSourceFilterKind.backedUp => remoteDeviceTotal,
+  // 未备份 = 本机有录像但电脑上还没有对应记录，估算时从本机条数里扣掉已备份部分。
+  RecordingSourceFilterKind.notBackedUp =>
+    (localLogicalCount - remoteDeviceTotal).clamp(0, localLogicalCount),
   RecordingSourceFilterKind.device => localLogicalCount + remoteTotal,
   RecordingSourceFilterKind.all =>
     localLogicalCount +

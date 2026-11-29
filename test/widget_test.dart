@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:packing_proof_mobile/app/packing_proof_mobile_app.dart';
 import 'package:packing_proof_mobile/app/packing_proof_theme.dart';
@@ -38,9 +39,9 @@ void main() {
       ),
     );
 
-    expect(find.text('开始工作'), findsOneWidget);
+    expect(find.text('开始录制'), findsOneWidget);
     expect(find.text('查看历史'), findsNothing);
-    expect(find.text('对准面单条码'), findsOneWidget);
+    expect(find.text('点击开始录制，或直接扫描面单'), findsOneWidget);
     expect(find.text('摄像头已就绪'), findsNothing);
     expect(find.text('连续录像 · 面单自动标记 · 仅存本机'), findsNothing);
     expect(find.byKey(const Key('scan-guide')), findsOneWidget);
@@ -53,10 +54,15 @@ void main() {
         tester.element(find.byKey(const Key('camera-preview-backing'))),
       ).colorScheme.surface,
     );
-    final PhysicalShape controlPanelShape = tester.widget<PhysicalShape>(
+    final Container controlPanel = tester.widget<Container>(
       find.byKey(const Key('recording-control-panel')),
     );
-    expect(controlPanelShape.color.a, closeTo(0.66, 0.01));
+    expect(controlPanel.color, Colors.transparent);
+    final Material statusPill = tester.widget<Material>(
+      find.byKey(const Key('control-status-pill')),
+    );
+    expect(statusPill.color, const Color(0xE6000000));
+    expect(statusPill.shape, isA<StadiumBorder>());
     expect(find.byType(TextField), findsNothing);
     expect(find.byKey(const Key('recording-button-shimmer')), findsNothing);
   });
@@ -240,6 +246,157 @@ void main() {
     expect(find.byIcon(Icons.flash_on_rounded), findsOneWidget);
   });
 
+  testWidgets('手动输入按钮复用相机控制按钮样式', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PackingHomeView(
+          phase: PackingSessionPhase.ready,
+          elapsed: Duration.zero,
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+          onManualTrackingPressed: () {},
+        ),
+      ),
+    );
+
+    final Finder button = find.byKey(const Key('manual-tracking-button'));
+    expect(button, findsOneWidget);
+    final Material background = tester.widget<Material>(
+      find.ancestor(of: button, matching: find.byType(Material)).first,
+    );
+    expect(background.color, const Color(0x99000000));
+    expect(background.shape, isA<CircleBorder>());
+    expect(tester.widget<IconButton>(button).tooltip, '输入单号');
+    expect(
+      tester.getRect(find.byKey(const Key('primary-work-button'))).right,
+      lessThan(tester.getRect(button).left),
+    );
+  });
+
+  testWidgets('手动输入单号可通过键盘完成键提交', (WidgetTester tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (BuildContext value) {
+            context = value;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+
+    String? submittedCode;
+    bool? submittedValidation;
+    final Future<void> dialog = showManualTrackingSheet(
+      context,
+      onSubmit: (String rawCode, {required bool validate}) async {
+        submittedCode = rawCode;
+        submittedValidation = validate;
+        return true;
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('支持扫码枪输入'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'TRACK-001');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await dialog;
+
+    expect(submittedCode, 'TRACK-001');
+    expect(submittedValidation, isTrue);
+    expect(find.text('输入单号'), findsNothing);
+  });
+
+  testWidgets('手动输入弹窗使用并保存校验开关状态', (WidgetTester tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (BuildContext value) {
+            context = value;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+
+    final List<bool> changes = <bool>[];
+    final Future<void> dialog = showManualTrackingSheet(
+      context,
+      initialValidate: false,
+      onValidateChanged: (bool value) async => changes.add(value),
+      onSubmit: (String rawCode, {required bool validate}) async => true,
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+    await tester.tap(find.byType(Checkbox));
+    await tester.pump();
+    expect(changes, <bool>[true]);
+
+    Navigator.of(context).pop();
+    await dialog;
+  });
+
+  testWidgets('提交失败后保持输入焦点且支持外接键盘回车', (WidgetTester tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (BuildContext value) {
+            context = value;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+
+    int submitCount = 0;
+    final Future<void> dialog = showManualTrackingSheet(
+      context,
+      onSubmit: (String rawCode, {required bool validate}) async {
+        submitCount++;
+        return submitCount == 3;
+      },
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'INVALID');
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText)).focusNode.hasFocus,
+      isTrue,
+    );
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(submitCount, 0);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText)).focusNode.hasFocus,
+      isTrue,
+    );
+
+    await tester.tap(find.widgetWithText(FilledButton, '提交'));
+    await tester.pump();
+    EditableText input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(input.focusNode.hasFocus, isTrue);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.numpadEnter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.numpadEnter);
+    await tester.pump();
+    input = tester.widget<EditableText>(find.byType(EditableText));
+    expect(submitCount, 2);
+    expect(input.focusNode.hasFocus, isTrue);
+
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await dialog;
+
+    expect(submitCount, 3);
+    expect(find.text('输入单号'), findsNothing);
+  });
+
   testWidgets('仅在待机时显示前后摄像头切换按钮', (WidgetTester tester) async {
     int switchCount = 0;
     await tester.pumpWidget(
@@ -390,11 +547,11 @@ void main() {
     expect(find.text('正在保存录像'), findsOneWidget);
   });
 
-  testWidgets('开始工作后等待面单且不显示录像计时', (WidgetTester tester) async {
+  testWidgets('开始录制后立即计时并等待面单切单', (WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: PackingHomeView(
-          phase: PackingSessionPhase.waitingForBarcode,
+          phase: PackingSessionPhase.recording,
           elapsed: Duration.zero,
           cameraSwitchAvailable: true,
           previewOverride: const ColoredBox(color: Colors.black),
@@ -404,11 +561,131 @@ void main() {
       ),
     );
 
-    expect(find.text('等待面单'), findsOneWidget);
-    expect(find.text('识别面单后自动开始录像'), findsOneWidget);
-    expect(find.text('结束工作'), findsOneWidget);
-    expect(find.byKey(const Key('recording-duration-pill')), findsNothing);
+    expect(find.text('录制中，等待面单'), findsOneWidget);
+    expect(find.text('扫描面单可关联本段录像'), findsOneWidget);
+    expect(find.text('停止录制'), findsOneWidget);
+    expect(find.byKey(const Key('recording-duration-pill')), findsOneWidget);
     expect(find.byKey(const Key('switch-camera-button')), findsNothing);
+  });
+
+  testWidgets('打开底部输入面板时预览视口不缩放', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true),
+        home: PackingHomeView(
+          phase: PackingSessionPhase.recording,
+          elapsed: const Duration(seconds: 8),
+          currentCode: '770017871213193',
+          nativePreviewSize: const Size(1080, 1920),
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+        ),
+      ),
+    );
+
+    final Rect before = tester.getRect(
+      find.byKey(const Key('camera-preview-viewport')),
+    );
+
+    // 手动输入面板/键盘顶起来：可用高度变小，但预览不该跟着缩，
+    // 否则拍摄画面会整体重排重采样，既改变取景也会掉帧。
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    // 录制态有持续动画，这里只泵一帧完成重排，不用 pumpAndSettle。
+    await tester.pump();
+
+    final Rect after = tester.getRect(
+      find.byKey(const Key('camera-preview-viewport')),
+    );
+    expect(after, before);
+  });
+
+  testWidgets('窗口被键盘缩短时预览取景同样不变', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true),
+        home: PackingHomeView(
+          phase: PackingSessionPhase.recording,
+          elapsed: const Duration(seconds: 8),
+          currentCode: '770017871213193',
+          nativePreviewSize: const Size(1080, 1920),
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+        ),
+      ),
+    );
+
+    final Rect before = tester.getRect(
+      find.byKey(const Key('camera-preview-viewport')),
+    );
+
+    // adjustResize 的另一种表现：窗口本身变矮，而不是 viewInsets 变大。
+    tester.view.physicalSize = const Size(390, 544);
+    await tester.pump();
+
+    expect(
+      tester.getRect(find.byKey(const Key('camera-preview-viewport'))),
+      before,
+    );
+  });
+
+  testWidgets('手动输入面板与系统键盘都不影响预览取景', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true),
+        home: PackingHomeView(
+          phase: PackingSessionPhase.recording,
+          elapsed: const Duration(seconds: 8),
+          currentCode: '770017871213193',
+          nativePreviewSize: const Size(1080, 1920),
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+        ),
+      ),
+    );
+
+    final Rect viewportBefore = tester.getRect(
+      find.byKey(const Key('camera-preview-viewport')),
+    );
+
+    // 真实路径：从录制页打开手动输入面板，再等系统软键盘顶起来。
+    final BuildContext context = tester.element(
+      find.byKey(const Key('camera-preview-viewport')),
+    );
+    showManualTrackingSheet(
+      context,
+      onSubmit: (String rawCode, {required bool validate}) async => true,
+    ).ignore();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(
+      tester.getRect(find.byKey(const Key('camera-preview-viewport'))),
+      viewportBefore,
+    );
   });
 
   testWidgets('录像中显示时长胶囊、加粗单号和红色结束按钮', (WidgetTester tester) async {
@@ -435,7 +712,7 @@ void main() {
     expect(find.byKey(const Key('recording-duration-pill')), findsOneWidget);
     expect(find.text('00:08'), findsOneWidget);
     expect(find.text('770017871213193'), findsOneWidget);
-    expect(find.text('结束工作'), findsOneWidget);
+    expect(find.text('停止录制'), findsOneWidget);
     expect(find.byKey(const Key('recording-button-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('camera-watermark-preview')), findsOneWidget);
     expect(find.textContaining('770017871213193'), findsNWidgets(3));
@@ -631,6 +908,45 @@ void main() {
     expect(controlPanel.bottom, lessThanOrEqualTo(640 - 36));
   });
 
+  testWidgets('扫码类黑色条幅统一落在下方提示区', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    Future<void> pumpScanBanner({
+      bool pairing = false,
+      bool history = false,
+    }) => tester.pumpWidget(
+      MaterialApp(
+        home: PackingHomeView(
+          phase: PackingSessionPhase.ready,
+          elapsed: Duration.zero,
+          pairingScanActive: pairing,
+          historyScanActive: history,
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+        ),
+      ),
+    );
+
+    const double screenMiddle = 844 / 2;
+    await pumpScanBanner(pairing: true);
+    expect(
+      tester.getCenter(find.byKey(const Key('computer-pairing-banner'))).dy,
+      greaterThan(screenMiddle),
+      reason: '电脑配对条幅要和其它提示一样落在下方',
+    );
+
+    await pumpScanBanner(history: true);
+    expect(
+      tester.getCenter(find.byKey(const Key('history-scan-banner'))).dy,
+      greaterThan(screenMiddle),
+      reason: '历史搜索扫码条幅要和其它提示一样落在下方',
+    );
+  });
+
   testWidgets('实时水印预览和录像始终只显示原生纹理中的水印', (WidgetTester tester) async {
     Future<void> pumpPhase(PackingSessionPhase phase) async {
       await tester.pumpWidget(
@@ -656,7 +972,7 @@ void main() {
     await pumpPhase(PackingSessionPhase.recording);
     expect(find.byKey(const Key('camera-watermark-preview')), findsNothing);
     expect(find.byKey(const Key('recording-duration-pill')), findsOneWidget);
-    expect(find.text('结束工作'), findsOneWidget);
+    expect(find.text('停止录制'), findsOneWidget);
 
     await pumpPhase(PackingSessionPhase.ready);
     expect(find.byKey(const Key('camera-watermark-preview')), findsNothing);
@@ -676,6 +992,23 @@ void main() {
     );
 
     expect(find.byKey(const Key('camera-watermark-preview')), findsOneWidget);
+  });
+
+  testWidgets('关闭添加水印后回退预览也不显示水印', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PackingHomeView(
+          phase: PackingSessionPhase.ready,
+          elapsed: const Duration(seconds: 8),
+          watermarkEnabled: false,
+          previewOverride: const ColoredBox(color: Colors.black),
+          onPrimaryPressed: () {},
+          onRetryPressed: () {},
+        ),
+      ),
+    );
+
+    expect(find.byKey(const Key('camera-watermark-preview')), findsNothing);
   });
 
   testWidgets('水印时钟只重建水印而不重建相机预览', (WidgetTester tester) async {

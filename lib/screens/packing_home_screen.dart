@@ -21,6 +21,7 @@ import '../models/order_info.dart';
 import '../models/storage_notice.dart';
 import '../models/lan_backup.dart';
 import '../services/preview_cover_transform.dart';
+import '../services/scan_guide_geometry.dart';
 import '../services/lan_backup_discovery_service.dart';
 import '../services/lan_backup_host_file_cache.dart';
 import '../services/continuous_camera_service.dart';
@@ -29,6 +30,7 @@ import '../services/session_repository.dart';
 import '../services/speech_prompt_service.dart';
 import '../services/watermark_geometry.dart';
 import '../widgets/order_info_sheet.dart';
+import '../widgets/text_selection_menu.dart';
 import '../widgets/tracking_number_keypad.dart';
 import '../widgets/two_button_confirm_dialog.dart';
 import 'recordings_screen.dart';
@@ -129,6 +131,26 @@ Future<bool> showComputerReplacementDialog(
 
 const String mobileAppDownloadUrl = packingProofAndroidReleasesUrl;
 
+/// 提示条上的版本号带构建号，跟「关于」页的 v1.2.3+11045 写法保持一致
+String _noticeVersionLabel(String version, int buildNumber) =>
+    buildNumber > 0 ? 'v$version+$buildNumber' : 'v$version';
+
+/// 更新提示条就一两行：第一行直接说要更新到哪个版本（含构建号）。
+/// 提示条本身就是"手机 App 更新"这件事，不用再写一遍；只有需要更新时，
+/// 才补一行电脑端给的原因。
+@visibleForTesting
+String mobileUpdateNoticeText(MobileAppUpdateNotice notice) {
+  if (notice.updateRequired) {
+    final String required =
+        _noticeVersionLabel(notice.minimumVersion, notice.minimumBuildNumber);
+    return notice.message.isEmpty
+        ? '电脑端要求 $required 或更高\n请更新后再继续使用'
+        : '最低 $required\n${notice.message}';
+  }
+  // 建议更新时不再复述"发现新版手机 App"：那正是提示条本身在说的事
+  return '最新 ${_noticeVersionLabel(notice.latestVersion, notice.latestBuildNumber)}';
+}
+
 @visibleForTesting
 Future<void> showMobileAppUpdateNotice(
   BuildContext context,
@@ -141,24 +163,10 @@ Future<void> showMobileAppUpdateNotice(
   controller = messenger.showMaterialBanner(
     MaterialBanner(
       leading: const Icon(Icons.system_update_rounded),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          const Text(
-            '手机 App 更新',
-            style: TextStyle(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            notice.message.isEmpty
-                ? '当前 APP 版本过低，需要更新\n'
-                      '电脑端要求使用 ${notice.minimumVersion} 或更高版本'
-                : notice.updateRequired
-                ? '${notice.message}\n最低兼容版本：${notice.minimumVersion}'
-                : '${notice.message}\n最新版本：${notice.latestVersion}',
-          ),
-        ],
+      // 就两行：合并了原来的标题行，高度也就降下来了
+      content: Text(
+        mobileUpdateNoticeText(notice),
+        style: const TextStyle(fontWeight: FontWeight.w600),
       ),
       actions: <Widget>[
         TextButton(
@@ -278,11 +286,14 @@ class _ManualTrackingSheetState extends State<_ManualTrackingSheet> {
     setState(() => _hasInput = hasText);
   }
 
+  /// 面板一打开就把焦点交给输入框，系统键盘交给框架在拿到焦点时自己拉起。
+  ///
+  /// 这里再补一条 `TextInput.show`，会让引擎在键盘弹出的过程中重复调用
+  /// `becomeFirstResponder`，iOS 上会崩在 UIKit 内部。
+  /// 接了扫码枪或外接键盘时系统会抑制软键盘，这里不去猜有没有外设，
+  /// 只看请求之后键盘到底有没有顶起来，没有才交给应用内键盘。
   void _showKeyboard() {
     _inputFocus.requestFocus();
-    unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
-    // 接了扫码枪或外接键盘时系统会抑制软键盘，这里不去猜有没有外设，
-    // 只看请求之后键盘到底有没有顶起来，没有才交给应用内键盘。
     _keyboardProbe?.cancel();
     _keyboardProbe = Timer(_systemKeyboardProbeDelay, () {
       if (!mounted || _systemKeyboardProbed) return;
@@ -298,12 +309,19 @@ class _ManualTrackingSheetState extends State<_ManualTrackingSheet> {
   void _toggleKeypad() {
     final bool show = !_keypadVisible;
     setState(() => _keypadOverride = show);
+    if (show) {
+      _inputFocus.requestFocus();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+      return;
+    }
+    // 输入框还握着焦点时框架不会再发一次 show（平台侧收起键盘不一定会断开
+    // 框架连接，例如安卓），这里补一条。焦点已经交出去时 requestFocus 会让
+    // 框架带着新连接自己拉起键盘，再补一条就是重复拉起了。
+    final bool frameworkHoldsConnection = _inputFocus.hasFocus;
     _inputFocus.requestFocus();
-    unawaited(
-      SystemChannels.textInput.invokeMethod<void>(
-        show ? 'TextInput.hide' : 'TextInput.show',
-      ),
-    );
+    if (frameworkHoldsConnection) {
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+    }
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -433,6 +451,7 @@ class _ManualTrackingSheetState extends State<_ManualTrackingSheet> {
                   controller: _input,
                   focusNode: _inputFocus,
                   autoFocus: true,
+                  contextMenuBuilder: buildFlutterTextSelectionMenu,
                   hintText: '输入或粘贴单号',
                   leading: const Icon(Icons.local_shipping_rounded),
                   onSubmitted: (String value) => unawaited(_submit(value)),
@@ -571,6 +590,8 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
   int _handledPairingReplacementRevision = 0;
   String _handledMobileUpdateSignature = '';
   bool _mobileUpdateNoticeScheduled = false;
+  bool _autoOpenCleanup = false;
+  int _handledStoragePolicyHintRevision = 0;
   int _handledStorageNoticeRevision = 0;
   bool _capabilityNoticeDialogShown = false;
   int _transientReturnTab = 1;
@@ -704,7 +725,7 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       await _controller.stopWork();
       return;
     }
-    await _controller.startWork();
+    await _controller.startRecording();
   }
 
   void _selectTab(int value) {
@@ -715,7 +736,7 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       to: value,
     )) {
       _resetExitIntent();
-      _showBackMessage('工作进行中，请先结束工作');
+      _showBackMessage('录制中，请先停止录制');
       return;
     }
     _resetExitIntent();
@@ -840,7 +861,7 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
         return;
       case PackingBackAction.keepWorking:
         _resetExitIntent();
-        _showBackMessage('工作进行中，请先结束工作');
+        _showBackMessage('录制中，请先停止录制');
         return;
       case PackingBackAction.showHome:
         _selectTab(1);
@@ -904,6 +925,19 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
           }
         }
         final int storageNoticeRevision = _controller.storageNoticeRevision;
+        final int storagePolicyHintRevision =
+            _controller.storagePolicyHintRevision;
+        if (storagePolicyHintRevision > _handledStoragePolicyHintRevision &&
+            _controller.storagePolicyHintPending &&
+            !_controller.isWorking &&
+            _controller.storagePressurePolicy ==
+                StoragePressurePolicy.preserveFootage) {
+          _handledStoragePolicyHintRevision = storagePolicyHintRevision;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _showStoragePolicyHintBanner();
+          });
+        }
         if (storageNoticeRevision > _handledStorageNoticeRevision) {
           _handledStorageNoticeRevision = storageNoticeRevision;
           final StorageNotice? notice = _controller
@@ -946,6 +980,9 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
               _transientReturnTab = 1;
             });
             _resetExitIntent();
+            // 搜索扫码结束后必须收回相机预览：预览留在历史页会继续送帧，
+            // 待机扫码会把同一张面单当成工作扫码，误触发「开始录像」。
+            unawaited(_controller.setPreviewActive(false));
           });
         }
         return PopScope<Object?>(
@@ -980,6 +1017,7 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
                       nativeLiveWatermark: _controller.capabilities.supports(
                         PlatformCapability.liveRecordingWatermark,
                       ),
+                      watermarkEnabled: _controller.watermarkEnabled,
                       capabilityMode: _controller.capabilityMode,
                       capabilityProbeMessage:
                           _controller.capabilityProbeMessage,
@@ -987,6 +1025,7 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
                       errorMessage: _controller.errorMessage,
                       scanWarningMessage: _controller.scanWarningMessage,
                       cameraNotice: _controller.cameraNotice,
+                      cameraNoticeWarning: _controller.cameraNoticeWarning,
                       rejectedBarcodeMessage:
                           _controller.rejectedBarcodeMessage,
                       pairingScanActive: _controller.pairingScanActive,
@@ -1078,6 +1117,49 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
     );
   }
 
+  /// 空间不足且当前仍是「优先保留录像」：持久横幅引导去改成「优先继续录制」，
+  /// 点「去设置」直接跳到「设置 → 录像清理」。
+  void _showStoragePolicyHintBanner() {
+    final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentMaterialBanner();
+    messenger.showMaterialBanner(
+      MaterialBanner(
+        key: const Key('storage-policy-hint-banner'),
+        leading: const Icon(Icons.cleaning_services_rounded),
+        content: const Text(
+          BackupStoragePolicy.preserveFootageInsufficientNotice,
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('storage-policy-hint-dismiss'),
+            onPressed: () {
+              messenger.hideCurrentMaterialBanner();
+              _controller.clearStoragePolicyHint();
+            },
+            child: const Text('知道了'),
+          ),
+          TextButton(
+            key: const Key('storage-policy-hint-open-settings'),
+            onPressed: () {
+              messenger.hideCurrentMaterialBanner();
+              _controller.clearStoragePolicyHint();
+              _openCleanupSettings();
+            },
+            child: const Text('去设置'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openCleanupSettings() {
+    _resetExitIntent();
+    setState(() {
+      _selectedTab = 2;
+      _autoOpenCleanup = true;
+    });
+  }
+
   Future<void> _showStorageNotice(StorageNotice notice) => showDialog<void>(
     context: context,
     builder: (BuildContext context) => AlertDialog(
@@ -1114,6 +1196,9 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       orderReceiverSnapshot: _controller.orderReceiverSnapshot,
       maxVolumeEnabled: _controller.maxVolumeEnabled,
       recordAudioEnabled: _controller.recordAudioEnabled,
+      watermarkEnabled: _controller.watermarkEnabled,
+      galleryAutoBackupEnabled: _controller.galleryAutoBackupEnabled,
+      galleryAutoBackupSupported: _controller.galleryAutoBackupSupported,
       preferredVideoCodec: _controller.preferredVideoCodec,
       recordingSpec: _controller.recordingSpec,
       availableRecordingSpecs: _controller.availableRecordingSpecs,
@@ -1127,6 +1212,11 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       backedRetention: _controller.backedRetention,
       returnUnbackedRetention: _controller.returnUnbackedRetention,
       returnBackedRetention: _controller.returnBackedRetention,
+      storagePressurePolicy: _controller.storagePressurePolicy,
+      autoOpenCleanup: mode == RecordingsScreenMode.settings && _autoOpenCleanup,
+      onCleanupOpened: () {
+        if (_autoOpenCleanup) setState(() => _autoOpenCleanup = false);
+      },
       backupSnapshot: _controller.backupSnapshot,
       backupListenable: _controller,
       backupSnapshotProvider: () => _controller.backupSnapshot,
@@ -1136,6 +1226,8 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       onRetryOrderReceiver: _controller.retryOrderReceiver,
       onMaxVolumeEnabledChanged: _controller.setMaxVolumeEnabled,
       onRecordAudioEnabledChanged: _controller.setRecordAudioEnabled,
+      onWatermarkEnabledChanged: _controller.setWatermarkEnabled,
+      onGalleryAutoBackupChanged: _controller.setGalleryAutoBackupEnabled,
       onPreferredVideoCodecChanged: _controller.setPreferredVideoCodec,
       onRecordingSpecChanged: _controller.setRecordingSpec,
       onRecordingOrientationChanged: _controller.setRecordingOrientation,
@@ -1148,21 +1240,32 @@ class _PackingHomeScreenState extends State<PackingHomeScreen>
       onDisconnectBackup: _controller.disconnectBackup,
       onRetryConnection: _controller.retryBackupConnection,
       onRetryBackup: _controller.retryBackup,
+      onUploadRecording: _controller.uploadSessionNow,
       onLoadBackupJobsForPaths: _controller.loadBackupJobsForPaths,
       onRefreshHistory: _controller.refreshSessions,
       onManagingChanged: (bool managing) {
         if (mounted) setState(() => _historyManaging = managing);
       },
-      capabilityMode:
+      cameraCapability:
           _controller.capabilities.supports(
             PlatformCapability.continuousCameraRecording,
           )
-          ? _controller.capabilityMode
+          ? CameraCapabilitySettings(
+              shippingPreference: _controller.cameraCapabilityPreferenceFor(
+                RecordingOperationMode.shipping,
+              ),
+              returnPreference: _controller.cameraCapabilityPreferenceFor(
+                RecordingOperationMode.returnGoods,
+              ),
+              onPreferenceChanged:
+                  _controller.setCameraCapabilityPreferenceFor,
+              showCard: _controller.showCameraCapabilityCard,
+            )
           : null,
-      capabilityStatusText: _controller.capabilityStatusText,
-      capabilityProbedAtMs: _controller.capabilityProbedAtMs,
-      showCameraCapabilityCard: _controller.showCameraCapabilityCard,
-      onRetryCapabilityProbe: _controller.retryCapabilityProbe,
+      scanBeepEnabled: _controller.scanBeepEnabled,
+      scanQrCodes: _controller.scanQrCodes,
+      onScanBeepEnabledChanged: _controller.setScanBeepEnabled,
+      onScanQrCodesChanged: _controller.setScanQrCodes,
       onLoadRemoteRecordings: _controller.fetchRemoteRecordings,
       onLoadLocalRecordings: _controller.loadLocalRecordings,
       onLoadRemoteRecordingStatuses: _controller.fetchRemoteRecordingStatuses,
@@ -1252,6 +1355,7 @@ class PackingHomeView extends StatelessWidget {
     this.errorMessage,
     this.scanWarningMessage,
     this.cameraNotice,
+    this.cameraNoticeWarning = false,
     this.rejectedBarcodeMessage,
     this.pairingScanActive = false,
     this.pairingMessage,
@@ -1271,6 +1375,7 @@ class PackingHomeView extends StatelessWidget {
     this.onFinishOrder,
     this.previewOverride,
     this.watermarkTimestamp,
+    this.watermarkEnabled = true,
     this.elapsedListenable,
     super.key,
   });
@@ -1288,12 +1393,16 @@ class PackingHomeView extends StatelessWidget {
   final RecordingOperationMode operationMode;
   final RecordingOrientation recordingOrientation;
   final bool nativeLiveWatermark;
+
+  /// 关闭「添加水印」后，Flutter 回退水印也不再绘制。
+  final bool watermarkEnabled;
   final CameraCapabilityMode? capabilityMode;
   final String? capabilityProbeMessage;
   final bool canFinishCurrentOrder;
   final String? errorMessage;
   final String? scanWarningMessage;
   final String? cameraNotice;
+  final bool cameraNoticeWarning;
   final String? rejectedBarcodeMessage;
   final bool pairingScanActive;
   final String? pairingMessage;
@@ -1400,6 +1509,7 @@ class PackingHomeView extends StatelessWidget {
       ),
     );
   }
+
   double get _portraitPreviewAspectRatio {
     final Size? sourceSize =
         nativePreviewSize ??
@@ -1413,6 +1523,32 @@ class PackingHomeView extends StatelessWidget {
         ? sourceSize.width / sourceSize.height
         : sourceSize.height / sourceSize.width;
   }
+}
+
+Size _previewSourceSize(PackingHomeView view) {
+  final Size? native = view.nativePreviewSize;
+  if (native != null && native.width > 0 && native.height > 0) {
+    return native;
+  }
+  final Size? preview = view.cameraController?.value.previewSize;
+  if (preview != null && preview.width > 0 && preview.height > 0) {
+    return preview.width > preview.height
+        ? Size(preview.height, preview.width)
+        : preview;
+  }
+  return Size.zero;
+}
+
+double _activeLensZoomRatio(PackingHomeView view) {
+  final String? activeCameraId = view.activeCameraId;
+  if (activeCameraId != null) {
+    for (final NativeCameraLens lens in view.backCameraLenses) {
+      if (lens.cameraId == activeCameraId) {
+        return lens.zoomRatio;
+      }
+    }
+  }
+  return 1.0;
 }
 
 class _CameraArea extends StatelessWidget {
@@ -1457,16 +1593,29 @@ class _CameraArea extends StatelessWidget {
         fit: StackFit.expand,
         children: <Widget>[
           Positioned.fill(child: preview),
-          if (!view.nativeLiveWatermark)
+          if (!view.nativeLiveWatermark && view.watermarkEnabled)
             Positioned.fill(child: _CameraWatermarkPlacement(view: view)),
-          Positioned(
-            left: 24,
-            right: 24,
-            top: 64,
-            bottom: lowerOverlayInset + 2,
-            child: const SizedBox(
-              key: Key('scan-guide'),
-              child: CustomPaint(painter: _ScanGuidePainter()),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints constraints) {
+                  return CustomPaint(
+                    key: const Key('scan-guide'),
+                    painter: _ScanGuidePainter(
+                      rect: scanGuideSquareRect(
+                        sourceSize: _previewSourceSize(view),
+                        canvasSize: Size(
+                          constraints.maxWidth,
+                          constraints.maxHeight,
+                        ),
+                        coverage: scanGuideCoverageForLens(
+                          _activeLensZoomRatio(view),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
             ),
           ),
           if (view.backCameraLenses.length >= 2 &&
@@ -1494,8 +1643,8 @@ class _CameraArea extends StatelessWidget {
               bottom: lowerOverlayInset,
               child: Align(
                 alignment: Alignment.bottomCenter,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                child: Stack(
+                  alignment: Alignment.center,
                   children: <Widget>[
                     _OperationModePills(
                       mode: view.operationMode,
@@ -1503,19 +1652,23 @@ class _CameraArea extends StatelessWidget {
                       enabled: !view._isBusy,
                       onChanged: view.onOperationModeChanged,
                     ),
-                    if (view.canFinishCurrentOrder) ...<Widget>[
-                      const SizedBox(width: 10),
-                      FilledButton.icon(
-                        key: const Key('finish-current-order-button'),
-                        onPressed: view.onFinishOrder,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFFFFA726),
-                          foregroundColor: const Color(0xFF3E2723),
+                    if (view.canFinishCurrentOrder)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton.icon(
+                          key: const Key('finish-current-order-button'),
+                          onPressed: view.onFinishOrder,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFA726),
+                            foregroundColor: const Color(0xFF3E2723),
+                            minimumSize: const Size(0, 48),
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          icon: const Icon(Icons.check_circle_outline_rounded),
+                          label: const Text('完成本单'),
                         ),
-                        icon: const Icon(Icons.check_circle_outline_rounded),
-                        label: const Text('完成本单'),
                       ),
-                    ],
                   ],
                 ),
               ),
@@ -1536,13 +1689,6 @@ class _CameraArea extends StatelessWidget {
                 ),
               ),
             ),
-          if (view._alternatingRecording)
-            const Positioned(
-              left: 18,
-              right: 18,
-              top: 72,
-              child: _AlternatingBanner(),
-            ),
           Positioned(
             left: 18,
             right: 18,
@@ -1551,10 +1697,43 @@ class _CameraArea extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                // 扫码类黑色条幅也落在下方，和常驻提醒、识别提示保持同一位置
+                if (view.pairingScanActive ||
+                    view.pairingMessage != null) ...<Widget>[
+                  _ComputerPairingBanner(
+                    key: const Key('computer-pairing-banner'),
+                    message: view.pairingMessage ?? '扫描电脑二维码',
+                    onCancel: view.onPairingCancel,
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (view.historyScanActive) ...<Widget>[
+                  _ComputerPairingBanner(
+                    key: const Key('history-scan-banner'),
+                    message: '对准条码，识别后自动筛选历史记录',
+                    onCancel: view.onHistoryScanCancel,
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                // 常驻提醒和大屏提示一样落在下方，不要跑到画面上方去
+                if (view._alternatingRecording) ...<Widget>[
+                  const _AlternatingBanner(),
+                  const SizedBox(height: 8),
+                ],
                 if (view.scanWarningMessage != null)
-                  _ScanWarningToast(message: view.scanWarningMessage!)
+                  _StatusBanner(
+                    containerKey: const Key('scan-warning-toast'),
+                    message: view.scanWarningMessage!,
+                    tone: _StatusBannerTone.warning,
+                  )
                 else if (view.cameraNotice != null)
-                  _CameraNoticeBanner(message: view.cameraNotice!)
+                  _StatusBanner(
+                    containerKey: const Key('camera-notice-banner'),
+                    message: view.cameraNotice!,
+                    tone: view.cameraNoticeWarning
+                        ? _StatusBannerTone.warning
+                        : _StatusBannerTone.info,
+                  )
                 else if (view.lastMarker != null)
                   _RecognitionToast(marker: view.lastMarker!),
                 if (view.rejectedBarcodeMessage != null) ...<Widget>[
@@ -1563,9 +1742,10 @@ class _CameraArea extends StatelessWidget {
                     alignment: Alignment.centerRight,
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 340),
-                      child: _ScanWarningToast(
-                        key: const Key('rejected-barcode-toast'),
+                      child: _StatusBanner(
+                        containerKey: const Key('rejected-barcode-toast'),
                         message: view.rejectedBarcodeMessage!,
+                        tone: _StatusBannerTone.warning,
                       ),
                     ),
                   ),
@@ -1588,26 +1768,6 @@ class _CameraArea extends StatelessWidget {
               ],
             ),
           ),
-          if (view.pairingScanActive || view.pairingMessage != null)
-            Positioned(
-              left: 20,
-              right: 20,
-              top: 88,
-              child: _ComputerPairingBanner(
-                message: view.pairingMessage ?? '扫描电脑二维码',
-                onCancel: view.onPairingCancel,
-              ),
-            ),
-          if (view.historyScanActive)
-            Positioned(
-              left: 20,
-              right: 20,
-              top: 24,
-              child: _ComputerPairingBanner(
-                message: '对准条码，识别后自动筛选历史记录',
-                onCancel: view.onHistoryScanCancel,
-              ),
-            ),
           if (view.flashAvailable &&
               !view.pairingScanActive &&
               !view.historyScanActive)
@@ -2023,7 +2183,7 @@ class _CameraWatermarkPlacement extends StatelessWidget {
 }
 
 class _ComputerPairingBanner extends StatelessWidget {
-  const _ComputerPairingBanner({required this.message, this.onCancel});
+  const _ComputerPairingBanner({super.key, required this.message, this.onCancel});
 
   final String message;
   final VoidCallback? onCancel;
@@ -2134,35 +2294,67 @@ class NativeCameraPreviewCover extends StatelessWidget {
 }
 
 class _ScanGuidePainter extends CustomPainter {
-  const _ScanGuidePainter();
+  const _ScanGuidePainter({required this.rect});
+
+  final Rect rect;
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (rect.width <= 0 || rect.height <= 0) return;
     const double inset = 1;
-    const double cornerLength = 28;
+    final double cornerLength = math.min(
+      28,
+      math.min(rect.width, rect.height) / 3,
+    );
+    final double left = rect.left + inset;
+    final double top = rect.top + inset;
+    final double right = rect.right - inset;
+    final double bottom = rect.bottom - inset;
     final Paint paint = Paint()
       ..color = Colors.white.withValues(alpha: 0.92)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2
       ..strokeCap = StrokeCap.round;
+    final double radius = math.min(12.0, cornerLength / 2);
+    final Radius cornerRadius = Radius.circular(radius);
     final Path path = Path()
-      ..moveTo(inset, inset + cornerLength)
-      ..lineTo(inset, inset)
-      ..lineTo(inset + cornerLength, inset)
-      ..moveTo(size.width - inset - cornerLength, inset)
-      ..lineTo(size.width - inset, inset)
-      ..lineTo(size.width - inset, inset + cornerLength)
-      ..moveTo(size.width - inset, size.height - inset - cornerLength)
-      ..lineTo(size.width - inset, size.height - inset)
-      ..lineTo(size.width - inset - cornerLength, size.height - inset)
-      ..moveTo(inset + cornerLength, size.height - inset)
-      ..lineTo(inset, size.height - inset)
-      ..lineTo(inset, size.height - inset - cornerLength);
+      ..moveTo(left, top + cornerLength)
+      ..lineTo(left, top + radius)
+      ..arcToPoint(
+        Offset(left + radius, top),
+        radius: cornerRadius,
+        clockwise: true,
+      )
+      ..lineTo(left + cornerLength, top)
+      ..moveTo(right - cornerLength, top)
+      ..lineTo(right - radius, top)
+      ..arcToPoint(
+        Offset(right, top + radius),
+        radius: cornerRadius,
+        clockwise: true,
+      )
+      ..lineTo(right, top + cornerLength)
+      ..moveTo(right, bottom - cornerLength)
+      ..lineTo(right, bottom - radius)
+      ..arcToPoint(
+        Offset(right - radius, bottom),
+        radius: cornerRadius,
+        clockwise: true,
+      )
+      ..lineTo(right - cornerLength, bottom)
+      ..moveTo(left + cornerLength, bottom)
+      ..lineTo(left + radius, bottom)
+      ..arcToPoint(
+        Offset(left, bottom - radius),
+        radius: cornerRadius,
+        clockwise: true,
+      )
+      ..lineTo(left, bottom - cornerLength);
     canvas.drawPath(path, paint);
   }
 
   @override
-  bool shouldRepaint(_ScanGuidePainter oldDelegate) => false;
+  bool shouldRepaint(_ScanGuidePainter oldDelegate) => oldDelegate.rect != rect;
 }
 
 class CameraPreviewCover extends StatelessWidget {
@@ -2313,83 +2505,82 @@ class _RecognitionToast extends StatelessWidget {
   }
 }
 
-class _ScanWarningToast extends StatelessWidget {
-  const _ScanWarningToast({super.key, required this.message});
+enum _StatusBannerTone { info, warning, error }
+
+/// 统一的状态条幅：信息（深灰）、警告（黄色）、错误（红色）。
+class _StatusBanner extends StatelessWidget {
+  const _StatusBanner({
+    required this.message,
+    required this.tone,
+    this.containerKey,
+    this.dense = false,
+  });
 
   final String message;
+  final _StatusBannerTone tone;
+  final Key? containerKey;
+  final bool dense;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      key: const Key('scan-warning-toast'),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    final (Color background, Color foreground, IconData icon) = switch (tone) {
+      _StatusBannerTone.info => (
+        const Color(0xE6323940),
+        Colors.white,
+        Icons.info_outline_rounded,
+      ),
+      _StatusBannerTone.warning => (
+        const Color(0xFFFFC107),
+        const Color(0xFF3E2723),
+        Icons.warning_amber_rounded,
+      ),
+      _StatusBannerTone.error => (
+        const Color(0xFFB3261E),
+        Colors.white,
+        Icons.error_outline_rounded,
+      ),
+    };
+    final Widget banner = Container(
+      key: containerKey,
+      padding: dense
+          ? const EdgeInsets.symmetric(horizontal: 8, vertical: 1)
+          : const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       decoration: BoxDecoration(
-        color: const Color(0xEBB3261E),
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x44000000),
-            blurRadius: 20,
-            offset: Offset(0, 8),
-          ),
-        ],
+        color: background,
+        borderRadius: BorderRadius.circular(dense ? 7 : 16),
+        boxShadow: dense
+            ? null
+            : const <BoxShadow>[
+                BoxShadow(
+                  color: Color(0x44000000),
+                  blurRadius: 20,
+                  offset: Offset(0, 8),
+                ),
+              ],
       ),
       child: Row(
+        mainAxisSize: dense ? MainAxisSize.min : MainAxisSize.max,
         children: <Widget>[
-          const Icon(Icons.warning_amber_rounded, color: Colors.white),
-          const SizedBox(width: 10),
-          Expanded(
+          Icon(icon, color: foreground, size: dense ? 12 : null),
+          SizedBox(width: dense ? 4 : 10),
+          Flexible(
             child: Text(
               message,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w800,
+              maxLines: dense ? 1 : null,
+              overflow: dense ? TextOverflow.ellipsis : null,
+              textAlign: dense ? TextAlign.center : TextAlign.start,
+              style: TextStyle(
+                color: foreground,
+                fontSize: dense ? 11 : null,
+                height: dense ? 1.2 : null,
+                fontWeight: dense ? FontWeight.w700 : FontWeight.w600,
               ),
             ),
           ),
         ],
       ),
     );
-  }
-}
-
-class _CameraNoticeBanner extends StatelessWidget {
-  const _CameraNoticeBanner({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      key: const Key('camera-notice-banner'),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: const Color(0xE6323940),
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x44000000),
-            blurRadius: 20,
-            offset: Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Row(
-        children: <Widget>[
-          const Icon(Icons.info_outline_rounded, color: Colors.white),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              message,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
+    return banner;
   }
 }
 
@@ -2424,7 +2615,7 @@ class _ControlPanel extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
                       Text(
-                        view.currentCode.isEmpty ? '等待面单' : view.currentCode,
+                        view.currentCode.isEmpty ? '录制中，等待面单' : view.currentCode,
                         key: const Key('current-shipping-code'),
                         maxLines: 1,
                         textAlign: TextAlign.center,
@@ -2437,29 +2628,42 @@ class _ControlPanel extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 1),
-                      GestureDetector(
-                        key: const Key('active-order-summary'),
-                        onTap: view.orderInfo == null
-                            ? null
-                            : () =>
-                                  showOrderInfoSheet(context, view.orderInfo!),
-                        child: Text(
-                          view.orderInfo?.summary ?? _recordingHint(view),
-                          maxLines: 1,
-                          textAlign: TextAlign.center,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: view.orderInfo?.hasRefundWarning == true
-                                ? const Color(0xFFFF8A80)
-                                : Colors.white70,
-                            fontSize: 12,
-                            height: 1.25,
-                            fontWeight: view.orderInfo == null
-                                ? FontWeight.normal
-                                : FontWeight.w700,
+                      if (view.orderInfo?.hasRefundWarning == true)
+                        GestureDetector(
+                          key: const Key('active-order-summary'),
+                          onTap: () =>
+                              showOrderInfoSheet(context, view.orderInfo!),
+                          child: _StatusBanner(
+                            containerKey: const Key('refund-order-banner'),
+                            message: view.orderInfo!.summary,
+                            tone: _StatusBannerTone.error,
+                            dense: true,
+                          ),
+                        )
+                      else
+                        GestureDetector(
+                          key: const Key('active-order-summary'),
+                          onTap: view.orderInfo == null
+                              ? null
+                              : () => showOrderInfoSheet(
+                                  context,
+                                  view.orderInfo!,
+                                ),
+                          child: Text(
+                            view.orderInfo?.summary ?? _recordingHint(view),
+                            maxLines: 1,
+                            textAlign: TextAlign.center,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                              height: 1.25,
+                              fontWeight: view.orderInfo == null
+                                  ? FontWeight.normal
+                                  : FontWeight.w700,
+                            ),
                           ),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -2473,8 +2677,7 @@ class _ControlPanel extends StatelessWidget {
                         ? '正在连接电脑'
                         : isError
                         ? (view.errorMessage ?? '请重新检查摄像头权限')
-                        // 这条提示只在未开始工作时出现，先说清要先点开始工作。
-                        : '点击开始工作后，对准条码',
+                        : '点击开始录制，或直接扫描面单',
                     maxLines: 1,
                     textAlign: TextAlign.center,
                     overflow: TextOverflow.ellipsis,
@@ -2688,8 +2891,8 @@ class _PrimaryWorkButtonState extends State<_PrimaryWorkButton>
                       : widget.isError
                       ? '重新检查'
                       : view._isWorking
-                      ? '结束工作'
-                      : '开始工作',
+                      ? '停止录制'
+                      : '开始录制',
                 ),
               ],
             ),
@@ -2731,7 +2934,11 @@ class _RecordingButtonShimmerPainter extends CustomPainter {
 
 String _recordingHint(PackingHomeView view) {
   if (view.currentCode.isEmpty) {
-    return '识别面单后自动开始录像';
+    return '扫描面单可关联本段录像';
+  }
+  if (view._alternatingRecording) {
+    // 轮换模式录像时识别是关掉的，不能提示用户去扫下一张
+    return '本次录像请点「完成本单」结束';
   }
   return switch (view.workMode) {
     WorkMode.continuousScan => '扫描下一张面单自动分段',

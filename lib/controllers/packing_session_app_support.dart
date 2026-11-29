@@ -77,16 +77,20 @@ mixin _PackingSessionAppSupport on ChangeNotifier {
   bool get _speechEnabled;
   bool get _maxVolumeEnabled;
   CameraCapabilityMode get _capabilityMode;
+  CameraCapabilityPreference get _capabilityPreference;
+  CameraCapabilityPreference get _shippingCapabilityPreference;
+  CameraCapabilityPreference get _returnCapabilityPreference;
   bool get _capabilityProbeRunning;
   String? get _capabilityProbeMessage;
   bool get _supportsCameraCapabilityNegotiation;
-  bool get _nativeRecordingFallback;
   Map<String, Object?>? get _capabilityState;
   UnbackedRetentionPolicy get _unbackedRetention;
   BackedRetentionPolicy get _backedRetention;
   UnbackedRetentionPolicy get _returnUnbackedRetention;
   BackedRetentionPolicy get _returnBackedRetention;
+  StoragePressurePolicy get _storagePressurePolicy;
   bool get _recordAudioEnabled;
+  bool get _watermarkEnabled;
   RecordingVideoCodec get _preferredVideoCodec;
   RecordingSpecPreset get _recordingSpec;
   List<RecordingSpecPreset> get _availableRecordingSpecs;
@@ -111,13 +115,19 @@ mixin _PackingSessionAppSupport on ChangeNotifier {
   bool get speechEnabled => _speechEnabled;
   bool get maxVolumeEnabled => _maxVolumeEnabled;
   CameraCapabilityMode get capabilityMode => _capabilityMode;
+  CameraCapabilityPreference get cameraCapabilityPreference =>
+      _capabilityPreference;
+  CameraCapabilityPreference cameraCapabilityPreferenceFor(
+    RecordingOperationMode mode,
+  ) => mode == RecordingOperationMode.returnGoods
+      ? _returnCapabilityPreference
+      : _shippingCapabilityPreference;
   bool get capabilityProbeRunning => _capabilityProbeRunning;
   String? get capabilityProbeMessage => _capabilityProbeMessage;
-  bool get showCameraCapabilityCard =>
-      _supportsCameraCapabilityNegotiation &&
-      ((_capabilityMode != CameraCapabilityMode.unverified &&
-              _capabilityMode != CameraCapabilityMode.full) ||
-          _nativeRecordingFallback);
+
+  /// 能力卡片现在同时承载「手动选择工作模式」，所以只要平台支持协商就展示，
+  /// 不再等降级发生后才出现（自动降级没有触发的机型正是需要它的场景）。
+  bool get showCameraCapabilityCard => _supportsCameraCapabilityNegotiation;
   bool get alternatingRecording =>
       _capabilityMode == CameraCapabilityMode.alternating && isRecording;
   bool get canFinishCurrentOrder =>
@@ -143,7 +153,9 @@ mixin _PackingSessionAppSupport on ChangeNotifier {
   UnbackedRetentionPolicy get returnUnbackedRetention =>
       _returnUnbackedRetention;
   BackedRetentionPolicy get returnBackedRetention => _returnBackedRetention;
+  StoragePressurePolicy get storagePressurePolicy => _storagePressurePolicy;
   bool get recordAudioEnabled => _recordAudioEnabled;
+  bool get watermarkEnabled => _watermarkEnabled;
   RecordingVideoCodec get preferredVideoCodec => _preferredVideoCodec;
   RecordingSpecPreset get recordingSpec => _recordingSpec;
   List<RecordingSpecPreset> get availableRecordingSpecs =>
@@ -196,6 +208,8 @@ mixin _PackingSessionAppSupport on ChangeNotifier {
   }
 
   Future<void> _logAppUpgradeIfNeeded(AppSettings settings) async {
+    _repository.settingsChanged = _handleSettingsChangedForDiagnostics;
+    await _logEffectiveConfig(settings);
     final Map<String, Object?> metadata = await _loadRuntimeMetadata();
     final String version = '${metadata['appVersion'] ?? ''}';
     final int buildNumber = (metadata['appBuildNumber'] as num?)?.toInt() ?? 0;
@@ -228,6 +242,25 @@ mixin _PackingSessionAppSupport on ChangeNotifier {
       version: version,
       buildNumber: buildNumber,
       buildIdentity: buildIdentity,
+    );
+  }
+
+  String? _lastDiagnosticConfigSignature;
+
+  Future<void> _handleSettingsChangedForDiagnostics(AppSettings settings) =>
+      _logEffectiveConfig(settings, source: 'change');
+
+  Future<void> _logEffectiveConfig(
+    AppSettings settings, {
+    String source = 'startup',
+  }) async {
+    final Map<String, Object?> config = settings.toDiagnosticJson();
+    final String signature = settings.diagnosticSignature;
+    if (signature == _lastDiagnosticConfigSignature) return;
+    _lastDiagnosticConfigSignature = signature;
+    await _runtimeLog.log(
+      kind: 'effective_config',
+      extra: <String, Object?>{'source': source, 'config': config},
     );
   }
 

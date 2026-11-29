@@ -1,6 +1,27 @@
 # Android 构建与发布
 
-本文档约定 PackingProof-Mobile 的 Android 本地 Release 测试包和正式发布流程。Android 是主要发布目标；原生 Gradle/JVM 测试、APK 构建及 Android 真机验证优先在局域网 Windows 编译机执行。
+本文档约定 PackingProof-Mobile 的 Android 本地 Release 测试包和正式发布流程。Android 是主要发布目标。
+
+Android 工具链（Gradle/JVM 测试、签名目录、APK 构建）只在 Windows 上，iOS 工具链（Xcode、TestFlight）只在 Mac 上；**Release 渠道凭据（gh / gitee）不绑定机器，哪一侧凭据可用就在哪一侧创建 Release**（APK 仍在 Windows 侧构建，必要时经局域网取回）。AI 在哪一边运行都走同一套顺序，缺的那一半按 `docs/cross-machine-development.md` 通过局域网 SSH 到具备该工具链的机器上执行，不要因为本机不是某一台就跳过。
+
+## 脚本总览
+
+发布涉及的脚本按调用顺序如下，接手发布时从上往下走即可：
+
+| 脚本 | 需要在这台机器上执行 | 作用 |
+| --- | --- | --- |
+| `Tools/Check-ReleasePrereqs.ps1` | Windows | 只读自检（PowerShell 7）：`.env`、签名目录、`gh` 登录态与 Gitee 令牌、工具链 |
+| `Tools/Check-ReleasePrereqs.sh` | Mac | 只读自检：TestFlight 凭据、`altool`、工具链、本机渠道（gh / gitee）可用性 |
+| `Tools/test-ci.sh` | 两台 | 本地 CI 门禁，各跑自己那一半 |
+| `Tools/Publish-Android.ps1` | Windows | 构建并校验正式签名 APK |
+| `Tools/Publish-iOS.sh` | Mac | 构建并校验 App Store IPA（不上传） |
+| `双击发布Release.bat` | Windows | 发布入口，调用 `Tools/Publish-Releases.ps1` |
+| `Tools/Publish-Releases.ps1` / `.sh` | 本机渠道可用的一侧 | 创建 GitHub + Gitee Release 并上传 APK 与 build-manifest.json（两份脚本等价） |
+| `Tools/Upload-TestFlight.sh` | Mac | 上传 IPA 到 TestFlight |
+
+本机配置集中在仓库根目录 `.env`，模板是已跟踪的 `.env.example`；真实凭据只存在于本机与持有发布权限的人手里，仓库内不保存。
+
+表里的机器指的是**具备该工具链的机器**，不代表 AI 只能在那一侧工作：缺哪一半就走 SSH 过去跑，并把输出和退出码读回来。
 
 ## 构建入口
 
@@ -20,8 +41,24 @@ dist/android/PackingProof-Mobile-v<versionName>+<versionCode>.apk
 
 它可覆盖安装到使用相同正式签名证书的现有应用，不用于正式发布。签名目录通过仓库外配置提供，任何凭据都不得写入仓库或日志。
 
+## 发布顺序
+
+固化为以下顺序，任一步失败都不得继续：
+
+0. 两半自检都要跑：Windows 侧用 PowerShell 7 跑 `pwsh -NoProfile -File Tools\Check-ReleasePrereqs.ps1`，Mac 侧跑 `./Tools/Check-ReleasePrereqs.sh`；当前环境缺工具链时按 `docs/cross-machine-development.md` 走 SSH 到另一台执行。有阻断项先解决，不要等构建到一半才发现凭据不齐。渠道凭据（gh / gitee）不绑定机器：发布前只要**至少有一侧**可用即可，两台机器都会报告本机渠道状态
+1. 提交全部改动，确认工作区干净，版本号已更新
+2. 本地 CI 两半都要跑：`./Tools/test-ci.sh`（Mac 侧跑 golden/RunnerTests/iOS 构建，Windows 侧跑 Android 原生测试）；在哪一侧运行都可以，另一侧走 SSH 补齐，跳过项必须在另一台补齐
+3. 建本地精确标签 `v<versionName>+<versionCode>`
+4. 以该标签身份执行发布构建：Android 在具备 Android 工具链的 Windows 机器上执行 `Tools/Publish-Android.ps1`，iOS 在 Mac 上执行 `Tools/Publish-iOS.sh`；不在那台机器时走局域网 SSH
+5. 构建与校验全部通过后，再推送 `main` 与标签到 GitHub 和 Gitee
+6. Release 在**渠道凭据可用的一侧**创建：APK 在 Windows 侧构建，先按 `SHA256SUMS.txt` 核对；Windows 侧双击 `双击发布Release.bat` 或执行 `pwsh -NoProfile -File Tools\Publish-Releases.ps1 <发布笔记文件> --title "<一句话内容>"`，Mac 侧执行 `./Tools/Publish-Releases.sh <发布笔记文件> --title "<一句话内容>"`（两份脚本等价，Mac 侧需先把 APK 取到 `dist/android/`），两条路径都一次性创建 GitHub 与 Gitee Release 并上传 APK
+7. iOS 执行 `./Tools/Upload-TestFlight.sh` 上传 TestFlight，不附 IPA
+
+Android 正式包只能在具备 Android 工具链的 Windows 编译机上构建（`Tools/Publish-Android.ps1`，签名目录来自仓库外配置）；Release 创建不绑定机器，哪一侧的渠道凭据可用就在哪一侧执行 `Tools/Publish-Releases.ps1` 或 `Tools/Publish-Releases.sh`。iOS 侧（golden/RunnerTests/iOS 构建/TestFlight 上传）只在 Mac 上。两边对等：AI 在哪一侧运行，就本侧直接跑、另一侧走局域网 SSH 补齐，不要因为“平时在某一台机器上工作”而跳过另一半。`.github/workflows/release.yml` 保留为手动触发（`workflow_dispatch`）的备用通道，日常发布不走它。
+
 ## 发布前验证与审计
 
+- 本地 CI（`Tools/test-ci.sh`）是发布门禁，检查项与 `.github/workflows/ci.yml` 保持一致；两者任一变更都要同步另一处
 - 执行 `flutter analyze`、完整 Flutter 测试、Android 原生测试和受影响的真机流程
 - 录制、相机、音频、权限、后台生命周期、安装升级和局域网备份变更必须真机验证
 - 审计自上个版本以来的完整变更，检查技术债、CPU/电池/IO/UI 性能、并发与竞态、遗漏需求、未解决缺陷或 TODO，以及资源生命周期回归
@@ -37,10 +74,10 @@ dist/android/PackingProof-Mobile-v<versionName>+<versionCode>.apk
 
 ```powershell
 git tag v0.5.4+11004
-pwsh -NoProfile -File Tools\Publish-Android.ps1 `
-  -SigningDirectory <external-signing-directory>
+pwsh -NoProfile -File Tools\Publish-Android.ps1
 ```
 
+- 签名目录不需要手动传：脚本会读取仓库根目录 `.env` 的 `PACKING_PROOF_SIGNING_DIRECTORY`。`.env` 已被 `.gitignore` 忽略，只存在于编译机本地，禁止提交。需要临时覆盖时才用 `-SigningDirectory <external-signing-directory>`；两者都缺失时脚本会直接失败
 - tag 优先使用 `v<versionName>+<increasing-versionCode>`，例如 `v0.5.4+11004`
 - 仅当 `pubspec.yaml` 中版本名称一致且包含 version code 时，才允许纯 `v<versionName>` tag
 - 正式脚本必须拒绝脏工作区、缺失或歧义 tag，以及缺少仓库外签名配置
@@ -52,7 +89,7 @@ pwsh -NoProfile -File Tools\Publish-Android.ps1 `
 
 ## 产物与发布平台
 
-正式输出必须包含：
+正式构建目录输出必须包含：
 
 ```text
 dist/android/PackingProof-Mobile-v<versionName>+<versionCode>.apk
@@ -64,13 +101,20 @@ build-manifest.json
 - 只有固定语音资源、元数据、Git revision、正式签名和 SHA256 全部验证通过，才算构建成功
 - keystore、`签名凭据.txt`、证书和其他签名配置必须位于仓库外，禁止打印、提交、复制或打包
 
-GitHub Release 使用 GitHub 插件或 `gh` 创建并上传 tag、APK、`SHA256SUMS.txt` 和发布笔记。Gitee Release 使用：
+GitHub/Gitee Release 上传 Android APK 和它同名的 `build-manifest.json` 两份附件。清单里带 `versionName` / `versionCode`，是**电脑端给手机端显示"最新构建号"的唯一来源** —— 电脑端只从 Release 附件里找这份清单并校验版本名一致，缺了它，手机端更新提示就只有版本号、没有构建号（历史上就是这么缺的）。清单只放这两个字段给电脑端读，其余字段仍属于本地发布门禁用途。iOS 不再上传 IPA，只发布到 TestFlight；`SHA256SUMS.txt` 仅用于本地发布门禁与问题追踪，不作为 Release 附件。
+
+两个平台的 Release 用哪一侧的渠道凭据就在哪一侧创建：`Tools/Publish-Releases.ps1`（Windows）与 `Tools/Publish-Releases.sh`（Mac）是等价实现，改动其一时必须同步另一处。它按当前精确 tag 找 `dist/android/` 下的 APK 和 `build-manifest.json`（两者缺一即失败），先建 GitHub Release（连不上时自动重试），再建 Gitee Release 并逐个上传这两份附件；已存在的 Release 会跳过创建，可安全重跑：
 
 ```powershell
-gitee auth status
-gitee release create --tag <tag> --name "..." --notes "..."
-gitee release upload <tag> dist/android/PackingProof-Mobile-v<versionName>+<versionCode>.apk SHA256SUMS.txt
+pwsh -NoProfile -File Tools\Publish-Releases.ps1 dist\android\RELEASE_NOTES-v<versionName>+<versionCode>.md `
+  --title "<一句话内容>" [--prerelease]
 ```
+
+- Gitee 令牌固定取仓库根目录 `.env` 的 `GITEE_TOKEN`，由脚本注入成同名环境变量后交给 CLI，脚本不打印也不落盘；CLI 自己保存的登录态只作回退，而且它按身份字符串各存一份、`gitee auth status` 在令牌失效时仍返回 0，不能用来判断可用性。GitHub 登录态由 `gh` 自己维护
+- 两个发布脚本在创建任何 Release 之前都会先校验 Gitee 令牌，认证不可用时直接失败并指出令牌来源，避免 GitHub 建好之后才在 Gitee 这一步断掉
+- Gitee 返回空间不足或附件配额不足时，先列出当前仓库的 Release，按发布时间从旧到新确认最老版本，再仅删除该 Release 及其附件，然后重试本次上传；不得为了腾空间删除当前最新版本、源码标签或本地构建产物
+- Gitee 会把附件名里的 `+` 显示成空格，属于平台行为，不是构建问题
+- 建 Gitee Release 必须带 `--target main`，否则接口会报 `target_commitish is missing`
 
 发布笔记必须基于仓库根目录的 `RELEASE_NOTES_TEMPLATE.md`：
 

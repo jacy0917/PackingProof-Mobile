@@ -25,6 +25,7 @@ import '../models/recording_orientation.dart';
 import '../models/speech_prompt.dart';
 import '../models/storage_notice.dart';
 import '../models/work_mode.dart';
+import '../platform/contracts/media_platform.dart';
 import '../platform/platform_capabilities.dart';
 import '../platform/platform_container.dart';
 import '../services/barcode_candidate_policy.dart';
@@ -33,15 +34,16 @@ import '../services/barcode_stability_tracker.dart';
 import '../services/barcode_work_mode_policy.dart';
 import '../services/camera_diagnostics_service.dart';
 import '../services/camera_capability_policy.dart';
-import '../services/camera_lens_policy.dart';
 import '../services/continuous_camera_service.dart';
 import '../services/diagnostics_log_service.dart';
 import '../services/initial_recording_prompt_policy.dart';
 import '../services/lan_backup_service.dart';
 import '../services/max_volume_service.dart';
+import '../services/microphone_busy_policy.dart';
 import '../services/order_info_receiver_service.dart';
 import '../services/rejected_barcode_policy.dart';
 import '../services/remote_video_clip_service.dart';
+import '../services/repeat_log_gate.dart';
 import '../services/nv21_center_crop.dart';
 import '../services/recording_timeline.dart';
 import '../services/recording_database.dart';
@@ -89,6 +91,7 @@ class PackingSessionController extends ChangeNotifier
     LanBackupSink? lanBackupService,
     VideoWatermarkSink? videoWatermarkService,
     OrderInfoReceiverSink? orderInfoReceiver,
+    SystemMediaPresenter? systemMediaPresenter,
     DiagnosticsLogService? runtimeLog,
     CameraDiagnosticsService? cameraDiagnostics,
     PlatformCapabilities? capabilities,
@@ -110,6 +113,9 @@ class PackingSessionController extends ChangeNotifier
        _videoWatermarkService =
            videoWatermarkService ?? VideoWatermarkService(),
        _orderInfoReceiver = orderInfoReceiver ?? OrderInfoReceiverService(),
+       _systemMediaPresenter =
+           systemMediaPresenter ??
+           AppContainer.forCurrentPlatform().systemMediaPresenter,
        _capabilities =
            capabilities ?? AppContainer.forCurrentPlatform().capabilities,
        _nativeCamera = cameraService,
@@ -134,6 +140,9 @@ class PackingSessionController extends ChangeNotifier
 
   static const Duration analysisInterval = Duration(milliseconds: 200);
   static const Duration transitionSettleDelay = Duration(milliseconds: 120);
+  static const Duration _previewTransitionQuietPeriod = Duration(
+    milliseconds: 350,
+  );
   static const Duration initialModeAnnouncementDelay = Duration(
     milliseconds: 250,
   );
@@ -155,6 +164,8 @@ class PackingSessionController extends ChangeNotifier
   final PlatformCapabilities _capabilities;
   @override
   final OrderInfoReceiverSink _orderInfoReceiver;
+  @override
+  final SystemMediaPresenter _systemMediaPresenter;
   final Future<PackageInfo> Function() _packageInfoLoader;
   final AppBuildConfig _buildConfig;
   @override
@@ -167,6 +178,9 @@ class PackingSessionController extends ChangeNotifier
   late final DiagnosticsLogService _runtimeLog;
   Future<Map<String, Object?>>? _runtimeMetadataFuture;
   Future<void> _previewStateTail = Future<void>.value();
+  Future<void>? _previewTransitionDrain;
+  int _previewTransitionRevision = 0;
+  bool _previewPauseRequested = false;
   int _pendingPreviewTransitions = 0;
   final Set<Future<void>> _backgroundTasks = <Future<void>>{};
   Future<void>? _shutdownFuture;
@@ -208,10 +222,15 @@ class PackingSessionController extends ChangeNotifier
   @override
   BackedRetentionPolicy _returnBackedRetention = BackedRetentionPolicy.days1;
   bool _appIsActive = true;
+  bool _workStoppedByInactive = false;
+  bool _stoppingForLifecycle = false;
+  bool _previewActive = false;
+  bool _wakelockApplied = false;
   @override
   String? _errorMessage;
   @override
   String? _cameraNotice;
+  bool _cameraNoticeWarning = false;
   String? _rejectedBarcodeMessage;
   @override
   bool _disposed = false;
@@ -222,6 +241,7 @@ class PackingSessionController extends ChangeNotifier
   int _segmentIndex = 1;
   bool _torchEnabled = false;
   bool _workActive = false;
+  bool _workStarting = false;
   int _operationGeneration = 0;
   Set<int> _hiddenRemoteRecordingIdItems = <int>{};
   Set<int> _hiddenRemoteRecordingIdSnapshot = const <int>{};
@@ -278,6 +298,7 @@ class PackingSessionController extends ChangeNotifier
   String? get scanWarningMessage =>
       _storageWarningMessage ?? _scanWarningMessage;
   String? get cameraNotice => _cameraNotice;
+  bool get cameraNoticeWarning => _cameraNoticeWarning;
   String? get rejectedBarcodeMessage => _rejectedBarcodeMessage;
   int get storageNoticeRevision => _storageNoticeRevision;
   @override
@@ -288,6 +309,7 @@ class PackingSessionController extends ChangeNotifier
   Set<int> get hiddenRemoteRecordingIds => _hiddenRemoteRecordingIdSnapshot;
   @override
   bool get isBusy =>
+      _workStarting ||
       _phase == PackingSessionPhase.initializing ||
       _phase == PackingSessionPhase.starting ||
       _phase == PackingSessionPhase.saving;
@@ -307,31 +329,13 @@ class PackingSessionController extends ChangeNotifier
       // Runtime metadata is diagnostic and must not delay camera availability.
     }
     await _resumePendingWatermarks();
+    await _initializeGalleryAutoBackup(settings);
     if (_capabilities.supports(PlatformCapability.lanBackup)) {
       if (!_backupListenerAttached) {
         _lanBackupService.addListener(_handleBackupChanged);
         _backupListenerAttached = true;
       }
-      try {
-        await _lanBackupService
-            .initialize(
-              autoEnabled: settings.lanBackupAutoEnabled,
-              unbackedRetention: settings.unbackedRetention,
-              backedRetention: settings.backedRetention,
-              returnUnbackedRetention: settings.returnUnbackedRetention,
-              returnBackedRetention: settings.returnBackedRetention,
-            )
-            .timeout(const Duration(seconds: 8));
-      } on Object catch (error) {
-        // 备份服务初始化失败不影响摄像头；记录原因，服务侧看门狗会自愈重试。
-        unawaited(
-          _runtimeLog.log(
-            kind: 'backup_service_init_failed',
-            extra: <String, Object?>{'error': error.toString()},
-          ),
-        );
-      }
-      if (_disposed) return;
+      if (!await _initializeBackupService(settings)) return;
       try {
         await _drainCleanupEvents();
       } on Object {
@@ -429,6 +433,9 @@ class PackingSessionController extends ChangeNotifier
         )) {
       return;
     }
+    final NativeCameraLens selectedLens = _backCameraLenses.firstWhere(
+      (NativeCameraLens lens) => lens.cameraId == cameraId,
+    );
     final Stopwatch stopwatch = Stopwatch()..start();
     bool usedFallback = false;
     try {
@@ -443,6 +450,9 @@ class PackingSessionController extends ChangeNotifier
       await _resolveCameraCapability();
       if (_phase == PackingSessionPhase.error) return;
       _setPhase(PackingSessionPhase.ready);
+      if (selectedLens.zoomRatio < 1.0) {
+        _showCameraNoticeWarning('超广角受硬件限制，扫码识别质量与速度不如主摄');
+      }
       unawaited(_captureCameraDiagnosticsSnapshot('switch_lens'));
     } on Object {
       usedFallback = true;
@@ -471,19 +481,21 @@ class PackingSessionController extends ChangeNotifier
   }
 
   @override
-  Future<void> startWork() async {
+  Future<void> startWork({bool startRecordingImmediately = false}) async {
     final int generation = ++_operationGeneration;
     final CameraController? camera = _cameraController;
     final bool cameraUnavailable = _supportsNativeCamera
         ? _nativeInitialization == null
         : camera == null || !camera.value.isInitialized;
-    if (cameraUnavailable || isBusy || isWorking) {
+    final bool alreadyStarting = _workStarting;
+    if (cameraUnavailable || alreadyStarting || isBusy || isWorking) {
       unawaited(
         _runtimeLog.log(
           kind: 'start_work_skipped',
           extra: <String, Object?>{
             'generation': generation,
             'cameraUnavailable': cameraUnavailable,
+            'alreadyStarting': alreadyStarting,
             'isBusy': isBusy,
             'isWorking': isWorking,
             'phase': _phase.name,
@@ -493,10 +505,12 @@ class PackingSessionController extends ChangeNotifier
       );
       return;
     }
-    await _repository.pauseSharedFileMigration();
+    _workStarting = true;
+    _setPhase(PackingSessionPhase.starting);
     final _PackingOperationTiming timing = _PackingOperationTiming();
     String timingOutcome = 'error';
     try {
+      await _repository.pauseSharedFileMigration();
       unawaited(
         _runtimeLog.log(
           kind: 'start_work',
@@ -504,7 +518,7 @@ class PackingSessionController extends ChangeNotifier
             'recordAudio': _recordAudioEnabled,
             'recordingSpec': _recordingSpec.storageValue,
             'videoCodec': _preferredVideoCodec.storageValue,
-            'nativeRecordingFallback': _nativeRecordingFallback,
+            'capabilityPreference': _capabilityPreference.storageValue,
             'capabilityMode': _capabilityMode.wireValue,
           },
         ),
@@ -515,12 +529,23 @@ class PackingSessionController extends ChangeNotifier
       _storageWarningMessage = null;
       final StorageSpaceResult storage = await timing.measure(
         'storageReclaim',
-        () => _checkAndHandleStorage(allowStop: false),
+        _reclaimStorage,
       );
       if (storage.insufficient) {
         timingOutcome = 'insufficient_storage';
-        _errorMessage = '存储空间不足 2GB，请清理空间或连接电脑完成录像备份';
-        notifyListeners();
+        if (_storagePressurePolicy == StoragePressurePolicy.preserveFootage) {
+          // 老用户默认「优先保留录像」：只清电脑确认过的备份，腾不出空间就
+          // 停录。这里明确告诉他去设置改成「优先继续录制」，并播报一句
+          // 说人话的空间不足提示，不再丢一句抽象的保存失败。
+          _errorMessage = BackupStoragePolicy.preserveFootageInsufficientNotice;
+          _speechService.enqueue(
+            SpeechPrompt.storageInsufficient,
+            incidentKey: SpeechPrompt.storageInsufficient.name,
+          );
+        } else {
+          _errorMessage = storage.insufficientMessage;
+        }
+        _setPhase(PackingSessionPhase.ready);
         await _resumeSharedFileMigrationIfIdle();
         return;
       }
@@ -544,9 +569,9 @@ class PackingSessionController extends ChangeNotifier
       }
       _beginInitialPromptFlow();
 
-      await timing.measure('wakelock', WakelockPlus.enable);
+      await timing.measure('wakelock', _syncWakelock);
       await timing.measure('preview', () => setPreviewActive(true));
-      await timing.measure('workScan', () => _setNativeWorkScanEnabled(true));
+      await timing.measure('workScan', () => _syncWorkScanForCamera());
       unawaited(_captureCameraDiagnosticsSnapshot('start_work'));
       _workActive = true;
       _startStorageMonitor();
@@ -554,8 +579,12 @@ class PackingSessionController extends ChangeNotifier
         'orderReceiver',
         () => _orderInfoReceiver.setBackgroundKeepAlive(false),
       );
-      _setElapsed(Duration.zero);
-      _setPhase(PackingSessionPhase.waitingForBarcode);
+      if (startRecordingImmediately) {
+        await timing.measure('recording', () => _startRecording(''));
+      } else {
+        _setElapsed(Duration.zero);
+        _setPhase(PackingSessionPhase.waitingForBarcode);
+      }
       timingOutcome = 'success';
       unawaited(
         _runtimeLog.log(
@@ -576,13 +605,13 @@ class PackingSessionController extends ChangeNotifier
           },
         ),
       );
-      await _setNativeWorkScanEnabled(false);
+      await _disableWorkScan();
       _cancelInitialPromptFlow();
       _workActive = false;
       _stopStorageMonitor();
       _activeOrderInfo = null;
       _timeline.reset();
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
       _setCameraError(error);
       await _resumeSharedFileMigrationIfIdle();
@@ -598,19 +627,21 @@ class PackingSessionController extends ChangeNotifier
           },
         ),
       );
-      await _setNativeWorkScanEnabled(false);
+      await _disableWorkScan();
       _cancelInitialPromptFlow();
       _workActive = false;
       _stopStorageMonitor();
       _activeOrderInfo = null;
       _timeline.reset();
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
-      _errorMessage = '无法开始录像，请重新检查摄像头\n$error';
+      _errorMessage = '无法开始录制，请重新检查摄像头\n$error';
       _setPhase(PackingSessionPhase.error);
       _speakErrorMessage(error.toString());
       await _resumeSharedFileMigrationIfIdle();
     } finally {
+      _workStarting = false;
+      if (!_disposed) notifyListeners();
       unawaited(
         _runtimeLog.log(
           kind: 'start_work_stage_timing',
@@ -618,6 +649,16 @@ class PackingSessionController extends ChangeNotifier
         ),
       );
     }
+  }
+
+  /// 开始录制按钮与 START 指令共用的入口：立即开录，不再等待面单。
+  Future<void> startRecording() async {
+    if (!isWorking) {
+      await startWork(startRecordingImmediately: true);
+      return;
+    }
+    if (!isWorking || isRecording || isBusy) return;
+    await _startRecording('');
   }
 
   @override
@@ -653,13 +694,13 @@ class PackingSessionController extends ChangeNotifier
         ),
       );
       _cancelInitialPromptFlow();
-      await _setNativeWorkScanEnabled(false);
+      await _disableWorkScan();
       _workActive = false;
       _stopStorageMonitor();
       _candidateCode = '';
       _setActiveOrderInfo(null, announce: false);
       _stabilityTracker.reset();
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
       _setPhase(PackingSessionPhase.ready);
       await _releaseStorageNoticeAfterWork();
@@ -679,7 +720,7 @@ class PackingSessionController extends ChangeNotifier
       return null;
     }
     _cancelInitialPromptFlow();
-    await _setNativeWorkScanEnabled(false);
+    await _disableWorkScan();
 
     _setPhase(PackingSessionPhase.saving);
     await WidgetsBinding.instance.endOfFrame;
@@ -695,7 +736,7 @@ class PackingSessionController extends ChangeNotifier
       _alternatingLastCompletedCode = null;
       _alternatingNoCodeSince = null;
       _stopStorageMonitor();
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
       await Future<void>.delayed(transitionSettleDelay);
       _setPhase(PackingSessionPhase.ready);
@@ -720,7 +761,11 @@ class PackingSessionController extends ChangeNotifier
       unawaited(
         _runtimeLog.log(
           kind: 'stop_work_error',
-          extra: <String, Object?>{'generation': generation, 'error': '$error'},
+          extra: <String, Object?>{
+            'generation': generation,
+            'error': '$error',
+            if (_stoppingForLifecycle) 'reason': 'app_inactive',
+          },
         ),
       );
       _timeline.reset();
@@ -728,12 +773,22 @@ class PackingSessionController extends ChangeNotifier
       _alternatingLastCompletedCode = null;
       _alternatingNoCodeSince = null;
       _stopStorageMonitor();
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
-      _errorMessage = '录像保存失败，请保留应用并重试\n$error';
-      _setPhase(PackingSessionPhase.error);
-      if (!silentStorageStop) {
-        _speakErrorMessage(error.toString());
+      if (_stoppingForLifecycle) {
+        // 锁屏/切后台导致的终止不是「录制失败」：录像已经按停止流程收尾，
+        // 只按普通「停止录制」告知，并说清下次别切后台、别锁屏。
+        _errorMessage = '应用切到后台或锁屏，录像已停止\n请保持屏幕常亮，别切后台、别锁屏';
+        _speechService.enqueue(
+          SpeechPrompt.recordingStopped,
+          incidentKey: SpeechPrompt.recordingStopped.name,
+        );
+      } else {
+        _errorMessage = '录像保存失败，请保留应用并重试\n$error';
+        _setPhase(PackingSessionPhase.error);
+        if (!silentStorageStop) {
+          _speakErrorMessage(error.toString());
+        }
       }
       await _resumeSharedFileMigrationIfIdle();
       return null;
@@ -894,8 +949,14 @@ class PackingSessionController extends ChangeNotifier
     );
     final List<RecordingSession> sessions = drafts
         .map(
-          (RecordingSession draft) =>
-              _sessionWithPath(draft, savedPath, orderInfo: _activeOrderInfo),
+          (RecordingSession draft) => _sessionWithPath(
+            draft,
+            savedPath,
+            orderInfo: _activeOrderInfo,
+            watermarkStatus: flutterRecordingWatermarkStatus(
+              watermarkEnabled: _watermarkEnabled,
+            ),
+          ),
         )
         .toList(growable: false);
     _sessions = await _repository.addSessions(sessions);
@@ -931,10 +992,16 @@ class PackingSessionController extends ChangeNotifier
           path: savedPath,
           draft: draft,
         ).copyWith(
-          watermarkStatus: nativeWatermarkStatus(stopped.watermarkDisposition),
+          watermarkStatus: nativeWatermarkStatus(
+            stopped.watermarkDisposition,
+            watermarkEnabled: _watermarkEnabled,
+          ),
         );
     _sessions = await _repository.addSession(session);
-    if (nativeWatermarkNeedsPostProcess(stopped.watermarkDisposition)) {
+    if (nativeWatermarkNeedsPostProcess(
+      stopped.watermarkDisposition,
+      watermarkEnabled: _watermarkEnabled,
+    )) {
       await _resumePendingWatermarks();
     } else {
       _runInBackground(
@@ -966,10 +1033,30 @@ class PackingSessionController extends ChangeNotifier
 
   Future<void> handleInactive() async {
     _appIsActive = false;
+    await _syncWakelock();
     final bool keepOrderReceiver = isWorking;
+    if (isWorking) _workStoppedByInactive = true;
+    // 锁屏、切后台都会走到这里：手里没有日志时，这条记录能直接证明
+    // "录二三十秒后屏幕黑掉、录像停"是不是被系统挂起造成的。
+    unawaited(
+      _runtimeLog.log(
+        kind: 'app_lifecycle',
+        extra: <String, Object?>{
+          'state': 'inactive',
+          'working': isWorking,
+          'recording': isRecording,
+          'phase': _phase.name,
+        },
+      ),
+    );
     await _orderInfoReceiver.setBackgroundKeepAlive(keepOrderReceiver);
     if (isWorking) {
-      await stopWork();
+      _stoppingForLifecycle = true;
+      try {
+        await stopWork();
+      } finally {
+        _stoppingForLifecycle = false;
+      }
     }
     if (_phase != PackingSessionPhase.saving) {
       await _disposeCamera();
@@ -979,6 +1066,23 @@ class PackingSessionController extends ChangeNotifier
 
   Future<void> handleResumed() async {
     _appIsActive = true;
+    await _syncWakelock();
+    if (_workStoppedByInactive) {
+      _workStoppedByInactive = false;
+      // 让操作员知道录像为什么只录了一半：锁屏/切后台会停录。
+      _showCameraNotice('锁屏或切到后台会停止录制，请保持屏幕常亮');
+    }
+    unawaited(
+      _runtimeLog.log(
+        kind: 'app_lifecycle',
+        extra: <String, Object?>{
+          'state': 'resumed',
+          'working': isWorking,
+          'recording': isRecording,
+          'phase': _phase.name,
+        },
+      ),
+    );
     final bool needsInitialization = _supportsNativeCamera
         ? _nativeInitialization == null
         : _cameraController?.value.isInitialized != true;
@@ -1007,19 +1111,54 @@ class PackingSessionController extends ChangeNotifier
 
   Future<void> setPreviewActive(bool active) async {
     if (!_supportsNativeCamera) return;
+    _previewActive = active;
+    if (!active) _previewPauseRequested = true;
+    _previewTransitionRevision++;
+    unawaited(_syncWakelock());
     _pendingPreviewTransitions++;
-    final Future<void> next = _previewStateTail.then((_) async {
-      try {
-        await _nativeCamera?.setPreviewActive(active);
-      } on Object {
-        // Preview power tuning must never block navigation or recording.
+    final Future<void> drain = _previewTransitionDrain ??=
+        _runPreviewTransitionDrain();
+    _previewStateTail = drain;
+    try {
+      await drain;
+    } finally {
+      _pendingPreviewTransitions--;
+    }
+  }
+
+  Future<void> _runPreviewTransitionDrain() async {
+    try {
+      while (true) {
+        // 等点击停下来，只处理这一批操作最终需要的状态。
+        int observedRevision;
+        do {
+          observedRevision = _previewTransitionRevision;
+          await Future<void>.delayed(_previewTransitionQuietPeriod);
+        } while (observedRevision != _previewTransitionRevision);
+        final int revision = _previewTransitionRevision;
+        final bool target = _previewActive;
+        final bool pauseRequested = _previewPauseRequested;
+        _previewPauseRequested = false;
+        if (target && pauseRequested) {
+          // 这一批操作曾进入历史页。即使最终马上回到录制页，也强制走一次
+          // 暂停/恢复，确保相机和预览纹理在同一批结束后确实重建。
+          await _setNativePreviewState(false);
+          if (revision != _previewTransitionRevision) continue;
+        }
+        await _setNativePreviewState(target);
+        if (revision == _previewTransitionRevision) return;
       }
-    });
-    final Future<void> tracked = next.whenComplete(
-      () => _pendingPreviewTransitions--,
-    );
-    _previewStateTail = tracked;
-    await tracked;
+    } finally {
+      _previewTransitionDrain = null;
+    }
+  }
+
+  Future<void> _setNativePreviewState(bool active) async {
+    try {
+      await _nativeCamera?.setPreviewActive(active);
+    } on Object {
+      // Preview power tuning must never block navigation or recording.
+    }
   }
 
   Future<void> _setNativeWorkScanEnabled(bool enabled) async {
@@ -1028,6 +1167,28 @@ class PackingSessionController extends ChangeNotifier
       await _nativeCamera?.setWorkScanEnabled(enabled);
     } on Object {
       if (enabled) rethrow;
+    }
+  }
+
+  /// 屏幕保持常亮 = 应用在前台且相机预览已打开。
+  ///
+  /// 待机扫码阶段（还没点「开始工作」）也算：屏幕一锁，系统会把应用挂起，
+  /// 待机扫码和正在进行的录像都会断掉，用户看到的就是"录二三十秒自动黑屏停
+  /// 了"。切到历史/设置或退到后台时预览关闭，这里随之放开。
+  Future<void> _syncWakelock() async {
+    final bool desired = _appIsActive && _previewActive;
+    if (desired == _wakelockApplied) return;
+    final bool previous = _wakelockApplied;
+    _wakelockApplied = desired;
+    try {
+      if (desired) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+    } on Object {
+      // broad-catch: 保持常亮失败不影响录像主流程，下次状态变化再试。
+      _wakelockApplied = previous;
     }
   }
 
@@ -1090,9 +1251,9 @@ class PackingSessionController extends ChangeNotifier
   @visibleForTesting
   void handleNativeRecordingFallbackForTesting(
     Map<Object?, Object?> info, {
-    bool persist = true,
+    bool recordDiagnostics = true,
   }) {
-    _handleNativeRecordingFallback(info, persist: persist);
+    _handleNativeRecordingFallback(info, recordDiagnostics: recordDiagnostics);
   }
 
   @visibleForTesting
@@ -1126,7 +1287,7 @@ class PackingSessionController extends ChangeNotifier
     } on Object catch (error) {
       _timeline.reset();
       _workActive = false;
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
       _errorMessage = '录像保存失败，请保留应用并重试\n$error';
       _setPhase(PackingSessionPhase.error);
@@ -1146,7 +1307,7 @@ class PackingSessionController extends ChangeNotifier
     if (camera == null || recordingId == null || completedId == null) {
       return null;
     }
-    if (_cachedStorageInsufficient || !isWorking) return null;
+    if (!isWorking || !await _ensureStorageForSegment()) return null;
     final _PackingOperationTiming timing = _PackingOperationTiming();
     String timingOutcome = 'error';
     try {
@@ -1160,7 +1321,7 @@ class PackingSessionController extends ChangeNotifier
       );
       final NativeRecordingSplit split = await timing.measure(
         'nativeSplit',
-        () => camera.split(nextPath, trackingNumber: code),
+        () => _splitNativeWithStorageRecovery(camera, nextPath, code),
       );
       unawaited(_captureCameraDiagnosticsSnapshot('native_split'));
       final RecordingSegmentTransition? transition = _timeline.startNext(
@@ -1196,13 +1357,19 @@ class PackingSessionController extends ChangeNotifier
             draft: transition.completed,
             orderInfo: completedOrderInfo,
           ).copyWith(
-            watermarkStatus: nativeWatermarkStatus(split.watermarkDisposition),
+            watermarkStatus: nativeWatermarkStatus(
+              split.watermarkDisposition,
+              watermarkEnabled: _watermarkEnabled,
+            ),
           );
       _sessions = await timing.measure(
         'persistSession',
         () => _repository.addSession(completed),
       );
-      if (nativeWatermarkNeedsPostProcess(split.watermarkDisposition)) {
+      if (nativeWatermarkNeedsPostProcess(
+        split.watermarkDisposition,
+        watermarkEnabled: _watermarkEnabled,
+      )) {
         await timing.measure('watermarkRecovery', _resumePendingWatermarks);
       } else {
         _runInBackground(
@@ -1281,7 +1448,7 @@ class PackingSessionController extends ChangeNotifier
     } on Object catch (error) {
       _timeline.reset();
       _workActive = false;
-      await WakelockPlus.disable();
+      await _syncWakelock();
       await _endMaxVolumeSession();
       _errorMessage = '录像分段保存失败\n$error';
       _setPhase(PackingSessionPhase.error);
@@ -1330,6 +1497,7 @@ class PackingSessionController extends ChangeNotifier
     RecordingSession session,
     String filePath, {
     OrderInfo? orderInfo,
+    WatermarkProcessingStatus? watermarkStatus,
   }) => RecordingSession(
     id: session.id,
     filePath: filePath,
@@ -1342,7 +1510,7 @@ class PackingSessionController extends ChangeNotifier
     operationMode: session.operationMode,
     recordingOrientation: session.recordingOrientation,
     videoCodec: session.videoCodec,
-    watermarkStatus: session.watermarkStatus,
+    watermarkStatus: watermarkStatus ?? session.watermarkStatus,
     watermarkAttemptCount: session.watermarkAttemptCount,
   );
 
@@ -1435,7 +1603,9 @@ class PackingSessionController extends ChangeNotifier
       return;
     }
     final SpeechPrompt prompt;
-    if (normalized.contains('permission') ||
+    if (normalized.contains('麦克风被占用')) {
+      prompt = SpeechPrompt.microphoneBusy;
+    } else if (normalized.contains('permission') ||
         normalized.contains('权限') ||
         normalized.contains('accessdenied') ||
         normalized.contains('accessrestricted')) {
@@ -1472,6 +1642,8 @@ class PackingSessionController extends ChangeNotifier
   @override
   Future<void> _disposeCamera() async {
     _cancelInitialPromptFlow();
+    _microphoneBusyRetryTimer?.cancel();
+    _microphoneBusyRetryTimer = null;
     if (_supportsNativeCamera) {
       final ContinuousCameraService? nativeCamera = _nativeCamera;
       _nativeCamera = null;
@@ -1629,6 +1801,7 @@ class PackingSessionController extends ChangeNotifier
     }
 
     await Future.wait<void>(<Future<void>>[
+      // 关停时必须直接释放，不能按"预览还开着"再判定一次。
       cleanup('wakelock', WakelockPlus.disable),
       if (camera != null) cleanup('camera', camera.dispose),
       if (nativeCamera != null) cleanup('nativeCamera', nativeCamera.dispose),

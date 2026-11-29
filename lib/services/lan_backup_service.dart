@@ -14,9 +14,11 @@ import '../models/recording_session.dart';
 import '../models/backup_retention_policy.dart';
 import '../platform/adapters/pigeon_backup_platform.dart';
 import '../platform/contracts/backup_platform.dart';
+import '../platform/device_platform.dart';
 import '../platform/generated/platform_api.g.dart';
 import 'lan_backup_compatibility.dart';
 import 'lan_backup_discovery_service.dart';
+import 'lan_backup_pairing_failure_policy.dart';
 import 'remote_video_clip_service.dart';
 
 class LanBackupUnsupportedException implements Exception {
@@ -164,6 +166,8 @@ abstract interface class LanBackupSink implements Listenable {
     UnbackedRetentionPolicy returnUnbackedRetention =
         UnbackedRetentionPolicy.days3,
     BackedRetentionPolicy returnBackedRetention = BackedRetentionPolicy.days1,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   });
   Future<void> pair(
     String qrValue, {
@@ -182,6 +186,8 @@ abstract interface class LanBackupSink implements Listenable {
     required BackedRetentionPolicy backed,
     UnbackedRetentionPolicy returnUnbacked = UnbackedRetentionPolicy.days3,
     BackedRetentionPolicy returnBacked = BackedRetentionPolicy.days1,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   });
   Future<void> enqueueFinalizedFile(
     String filePath,
@@ -195,7 +201,9 @@ abstract interface class LanBackupSink implements Listenable {
     List<RecordingSession> sessions, {
     bool forceRestart = false,
   });
-  Future<void> retry(String jobId);
+
+  /// 重新排队备份任务；[manual] 为 true 表示操作员手动上传，不受自动备份开关限制。
+  Future<void> retry(String jobId, {bool manual = false});
   Future<void> cancel(String jobId);
   Future<LanBackupJobsByPaths> jobsForPaths(Iterable<String> paths);
   Future<LanBackupCleanupPage> cleanupEvents({
@@ -232,6 +240,7 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     Future<void> Function(Duration)? retryDelay,
     Future<void> Function(String kind, Map<String, Object?> extra)? logEvent,
     LanBackupHostLocator? hostLocator,
+    bool? isIOS,
   }) : _platform = platform ?? PigeonBackupNativePlatform(),
        _httpClient = httpClient ?? HttpClient(),
        // Keep the public injection name readable while the stored callback remains private.
@@ -241,7 +250,8 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
        _retryDelay = retryDelay ?? Future<void>.delayed,
        // Keep the public injection name readable while the stored callback remains private.
        // ignore: prefer_initializing_formals
-       _logEvent = logEvent {
+       _logEvent = logEvent,
+       _isIOS = isIOS ?? Platform.isIOS {
     _hostLocator = hostLocator ?? LanBackupHostLocatorService();
     _ownsHostLocator = hostLocator == null;
     // 跨网段连接主机时，默认 connect 可能长时间挂起并累积半开 socket，
@@ -261,6 +271,7 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
   final Future<void> Function(Duration) _retryDelay;
   final Future<void> Function(String kind, Map<String, Object?> extra)?
   _logEvent;
+  final bool _isIOS;
   late final LanBackupHostLocator _hostLocator;
   late final bool _ownsHostLocator;
   Timer? _heartbeatTimer;
@@ -321,6 +332,8 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     UnbackedRetentionPolicy returnUnbackedRetention =
         UnbackedRetentionPolicy.days3,
     BackedRetentionPolicy returnBackedRetention = BackedRetentionPolicy.days1,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   }) async {
     _attachNativeHandler();
     _snapshot = _snapshot.copyWith(autoEnabled: autoEnabled);
@@ -350,6 +363,9 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
             'backedRetentionDays': backedRetention.days,
             'returnUnbackedRetentionDays': returnUnbackedRetention.days,
             'returnBackedRetentionDays': returnBackedRetention.days,
+            ...BackupStoragePolicy.toNativeRequest(
+              pressurePolicy: storagePressurePolicy,
+            ),
           });
       _accessKey = await _platform.loadAccessKey() ?? '';
       _applyNativeSummary(summary);
@@ -402,6 +418,12 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     Uri baseUri, {
     LanBackupPairingConfirmation? replacementConfirmation,
   }) async {
+    final String address = '${baseUri.host}:${baseUri.port}';
+    _log('computer_connect_attempt', <String, Object?>{
+      'address': address,
+      'platform': currentDevicePlatformId(),
+      'replacement': replacementConfirmation != null,
+    });
     await _ensureWifiConnected();
     final LanBackupEndpoint candidateEndpoint;
     try {
@@ -454,6 +476,7 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
       message: '已向“${candidateEndpoint.computerName}”发送连接申请，请在电脑上点击“允许连接”',
     );
     notifyListeners();
+    final Stopwatch enrollmentStopwatch = Stopwatch()..start();
     try {
       final Uri enrollmentUri = baseUri.replace(
         path: '/api/mobile-backup/enroll',
@@ -463,6 +486,8 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
           'deviceId': _signingDeviceId,
           'deviceName': _snapshot.deviceName,
           'deviceKind': 'mobile',
+          // 主机按平台分配"安卓N/苹果N"昵称；不带平台时只能落到"从机N"。
+          'platform': currentDevicePlatformId(),
           'clientVersion': _appVersion,
           'clientBuildNumber': _appBuildNumber,
           'backupProtocol': backupProtocol,
@@ -654,10 +679,16 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
       );
       notifyListeners();
       throw friendly;
-    } on SocketException {
+    } on SocketException catch (error) {
       if (revision != _pairingRevision) return;
+      _logConnectFailure(
+        error,
+        address: address,
+        stage: 'enroll',
+        stopwatch: enrollmentStopwatch,
+      );
       const friendly = LanBackupConnectionException(
-        '无法通过局域网连接电脑，请确认手机和电脑连接了同一个 Wi-Fi',
+        LanBackupPairingFailurePolicy.socketNotice,
       );
       _snapshot = restoreSnapshot.copyWith(
         connectionStatus: LanConnectionStatus.offline,
@@ -665,17 +696,29 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
       );
       notifyListeners();
       throw friendly;
-    } on TimeoutException {
+    } on TimeoutException catch (error) {
       if (revision != _pairingRevision) return;
-      const error = LanBackupApprovalTimeoutException();
+      _logConnectFailure(
+        error,
+        address: address,
+        stage: 'enroll',
+        stopwatch: enrollmentStopwatch,
+      );
+      const friendly = LanBackupApprovalTimeoutException();
       _snapshot = restoreSnapshot.copyWith(
         connectionStatus: LanConnectionStatus.approvalUnavailable,
-        message: error.message,
+        message: friendly.message,
       );
       notifyListeners();
-      throw error;
+      throw friendly;
     } on Object catch (error) {
       if (revision != _pairingRevision) return;
+      _logConnectFailure(
+        error,
+        address: address,
+        stage: 'enroll',
+        stopwatch: enrollmentStopwatch,
+      );
       const friendly = LanBackupApprovalUnavailableException(
         '电脑端暂时无法处理连接申请，请稍后再试',
       );
@@ -709,15 +752,53 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     return (code: '', message: '');
   }
 
+  /// 连接电脑失败时写一条诊断日志：地址、失败阶段、异常类型与耗时。
+  ///
+  /// 界面只拿得到中文提示，原始异常（例如 5 秒超时的 `TimeoutException`）必须
+  /// 落进导出日志，用户报「连不上电脑」时才能看清是哪一段、哪一个地址失败。
+  void _logConnectFailure(
+    Object error, {
+    required String address,
+    required String stage,
+    required Stopwatch stopwatch,
+  }) {
+    _log('computer_connect_failed', <String, Object?>{
+      'address': address,
+      'stage': stage,
+      'errorType': error.runtimeType.toString(),
+      'error': '$error',
+      'elapsedMs': stopwatch.elapsedMilliseconds,
+    });
+  }
+
   Future<LanBackupEndpoint> _readBackupHostIdentity(Uri baseUri) async {
-    final HttpClientRequest request = await _httpClient
-        .getUrl(baseUri.replace(path: '/api/node-info'))
-        .timeout(const Duration(seconds: 5));
-    request.followRedirects = false;
-    final HttpClientResponse response = await request.close().timeout(
-      const Duration(seconds: 8),
-    );
-    final String body = await utf8.decoder.bind(response).join();
+    final String address = '${baseUri.host}:${baseUri.port}';
+    final Stopwatch stopwatch = Stopwatch()..start();
+    final HttpClientRequest request;
+    final HttpClientResponse response;
+    final String body;
+    try {
+      request = await _httpClient
+          .getUrl(baseUri.replace(path: '/api/node-info'))
+          .timeout(const Duration(seconds: 5));
+      request.followRedirects = false;
+      response = await request.close().timeout(const Duration(seconds: 8));
+      body = await utf8.decoder.bind(response).join();
+    } on Object catch (error) {
+      // broad-catch: 三步都只是"把请求发出去并把响应读回来"，任何异常都等于
+      // 连不上电脑。必须在这里换成操作员看得懂、能照着做的提示：以前 5 秒超时
+      // 会把 `TimeoutException after 0:00:05.000000: Future not completed`
+      // 原样显示在「连接电脑失败」弹窗里，用户一头雾水。
+      _logConnectFailure(
+        error,
+        address: address,
+        stage: 'identity',
+        stopwatch: stopwatch,
+      );
+      throw LanBackupConnectionException(
+        LanBackupPairingFailurePolicy.noticeFor(error, isIOS: _isIOS),
+      );
+    }
     if (response.statusCode != HttpStatus.ok) {
       throw const LanBackupConnectionException('无法读取保存主机信息');
     }
@@ -928,12 +1009,17 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     required BackedRetentionPolicy backed,
     UnbackedRetentionPolicy returnUnbacked = UnbackedRetentionPolicy.days3,
     BackedRetentionPolicy returnBacked = BackedRetentionPolicy.days1,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   }) async {
     await _platform.updateRetentionSchedule(<String, Object?>{
       'unbackedRetentionDays': unbacked.days,
       'backedRetentionDays': backed.days,
       'returnUnbackedRetentionDays': returnUnbacked.days,
       'returnBackedRetentionDays': returnBacked.days,
+      ...BackupStoragePolicy.toNativeRequest(
+        pressurePolicy: storagePressurePolicy,
+      ),
     });
     await refresh();
   }
@@ -1037,10 +1123,10 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
   }
 
   @override
-  Future<void> retry(String jobId) async {
-    await _platform.requeueJob(jobId);
+  Future<void> retry(String jobId, {bool manual = false}) async {
+    await _platform.requeueJob(jobId, manual: manual);
     await refresh();
-    _log('backup_retry', <String, Object?>{'jobId': jobId});
+    _log('backup_retry', <String, Object?>{'jobId': jobId, 'manual': manual});
   }
 
   @override
@@ -1639,7 +1725,7 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
       'baseUrl': endpoint.baseUri.toString(),
       'accessKey': _accessKey,
       'computerId': endpoint.computerId,
-      'computerName': endpoint.computerName,
+      'computerName': _latestComputerName(endpoint),
       'deviceName': _snapshot.deviceName,
       'supportsUploadVideoCodec': _uploadVideoCodecEnabled,
     });
@@ -1730,6 +1816,12 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     request.headers.set('X-EPM-Signature', signature);
     request.headers.set('X-EPM-Device-Id', deviceId);
     request.headers.set('X-EPM-Device-Kind', 'mobile');
+    // 备份上传、能力查询等由 Dart 直接发出的请求也要带平台，
+    // 否则主机在这些路径上只能按"从机"兜底命名。
+    final String platformId = currentDevicePlatformId();
+    if (platformId.isNotEmpty) {
+      request.headers.set(devicePlatformHeaderName, platformId);
+    }
     if (_snapshot.deviceName.isNotEmpty) {
       request.headers.set(
         'X-EPM-Device-Name',
@@ -1778,6 +1870,8 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
           'connected': connected,
           'nodeId': _snapshot.deviceId,
           'deviceType': 'mobile',
+          // 主机只在注册/心跳时读到平台，缺了它昵称前缀会退回"从机"。
+          'platform': currentDevicePlatformId(),
           'orderReceiverPort': 5280,
           'capabilities': const <String>['recording', 'order-receiver'],
           'appVersion': _appVersion,
@@ -1932,7 +2026,7 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
       'baseUrl': endpoint.baseUri.toString(),
       'accessKey': _accessKey,
       'computerId': endpoint.computerId,
-      'computerName': endpoint.computerName,
+      'computerName': _latestComputerName(endpoint),
       'deviceName': _snapshot.deviceName,
       'supportsUploadVideoCodec': _uploadVideoCodecEnabled,
       'recoverIncompatibleFailuresOnly': true,
@@ -1947,19 +2041,43 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
 
       final String assignedDisplayName =
           '${decoded['assignedDisplayName'] ?? ''}'.trim();
+      // 电脑改名后心跳会带回新名字；缺字段或空白表示主机没给，不能清掉已存的名字
+      final String computerName = '${decoded['computerName'] ?? ''}'.trim();
       final LanBackupEndpoint? endpoint = _snapshot.endpoint;
-      if (assignedDisplayName.isNotEmpty &&
-          assignedDisplayName != _snapshot.deviceName &&
-          endpoint != null) {
+      final bool deviceNameChanged =
+          assignedDisplayName.isNotEmpty &&
+          assignedDisplayName != _snapshot.deviceName;
+      final bool computerNameChanged =
+          endpoint != null &&
+          computerName.isNotEmpty &&
+          computerName != endpoint.computerName;
+      if (endpoint != null && (deviceNameChanged || computerNameChanged)) {
+        final String nextDeviceName = deviceNameChanged
+            ? assignedDisplayName
+            : _snapshot.deviceName;
+        final String nextComputerName = computerNameChanged
+            ? computerName
+            : endpoint.computerName;
         await _platform.saveConnection(<String, Object?>{
           'baseUrl': endpoint.baseUri.toString(),
           'accessKey': _accessKey,
           'computerId': endpoint.computerId,
-          'computerName': endpoint.computerName,
-          'deviceName': assignedDisplayName,
+          'computerName': nextComputerName,
+          'deviceName': nextDeviceName,
           'supportsUploadVideoCodec': _uploadVideoCodecEnabled,
         });
-        _snapshot = _snapshot.copyWith(deviceName: assignedDisplayName);
+        _snapshot = _snapshot.copyWith(
+          deviceName: nextDeviceName,
+          endpoint: computerNameChanged
+              ? LanBackupEndpoint(
+                  baseUri: endpoint.baseUri,
+                  accessKey: endpoint.accessKey,
+                  computerId: endpoint.computerId,
+                  computerName: nextComputerName,
+                  lastConnectedAt: endpoint.lastConnectedAt,
+                )
+              : null,
+        );
         notifyListeners();
       }
 
@@ -1986,6 +2104,20 @@ class LanBackupService extends ChangeNotifier implements LanBackupSink {
     } on Object {
       // Invalid or newer policy formats are ignored for forward compatibility.
     }
+  }
+
+  /// 写回连接信息时要用的电脑名。
+  ///
+  /// 等待网络期间心跳可能已经改过名字：这里取内存里最新的名字，避免把旧名字
+  /// 覆盖回磁盘，让下一次心跳看不出差异。
+  String _latestComputerName(LanBackupEndpoint endpoint) {
+    final LanBackupEndpoint? current = _snapshot.endpoint;
+    if (current != null &&
+        current.computerId == endpoint.computerId &&
+        current.computerName.trim().isNotEmpty) {
+      return current.computerName;
+    }
+    return endpoint.computerName;
   }
 
   void _applyNativeSummary(BackupSummaryDto value) {

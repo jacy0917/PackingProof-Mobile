@@ -86,6 +86,42 @@ internal enum class LiveWatermarkSegmentDisposition {
     FAILED_PARTIAL,
 }
 
+/** 空闲预览的水印动作：`SHOW_TIMESTAMP` 只贴时间，`CLEAR` 完全不绘制。 */
+internal enum class LiveWatermarkIdleAction {
+    SHOW_TIMESTAMP,
+    CLEAR,
+}
+
+/**
+ * 「添加水印」开关的判定口径：关闭时预览与成片都不绘制水印。
+ *
+ * 此时片段本身就是最终成片，既不产生"待补录"，也不该按水印失败上报。
+ */
+internal object LiveWatermarkActivationPolicy {
+    fun useCompositorWatermark(
+        watermarkEnabled: Boolean,
+        glPipeline: Boolean,
+        hasCompositor: Boolean,
+    ): Boolean = watermarkEnabled && glPipeline && hasCompositor
+
+    /**
+     * 未录像（空闲预览、结束工作、会话重建）时合成器该做什么。开关开着只贴时间戳，
+     * 关掉必须彻底清空 —— 无条件贴时间戳会让关掉的开关在预览里「复活」。
+     */
+    fun idleAction(watermarkEnabled: Boolean): LiveWatermarkIdleAction =
+        if (watermarkEnabled) {
+            LiveWatermarkIdleAction.SHOW_TIMESTAMP
+        } else {
+            LiveWatermarkIdleAction.CLEAR
+        }
+
+    fun effectiveDisposition(
+        watermarkEnabled: Boolean,
+        disposition: LiveWatermarkSegmentDisposition,
+    ): LiveWatermarkSegmentDisposition =
+        if (watermarkEnabled) disposition else LiveWatermarkSegmentDisposition.COMPLETED
+}
+
 /** Sticky fail-open state: a watermark error never makes the underlying recording unusable. */
 internal class LiveWatermarkSegmentState {
     private var renderedFrameCount = 0L
@@ -245,6 +281,45 @@ internal object CameraSurfaceLifecyclePolicy {
         } else {
             current
         }
+}
+
+/**
+ * 工作模式在运行期的取值：本次会话的停摆降级只是临时结论，不改写已探明的能力模式。
+ */
+internal object CameraCapabilityRuntimePolicy {
+    private val degradableModes = setOf(
+        CameraCapabilityMode.FULL,
+        CameraCapabilityMode.UNVERIFIED,
+    )
+
+    fun effectiveRecordingMode(
+        mode: CameraCapabilityMode,
+        sessionFallback: Boolean,
+    ): CameraCapabilityMode =
+        if (sessionFallback && mode in degradableModes) {
+            CameraCapabilityMode.ENCODER_ANALYSIS
+        } else {
+            mode
+        }
+}
+
+/**
+ * 可见预览输出策略：只有「录像中 + 不预览」才停住预览画面，空闲时始终显示。
+ *
+ * GL 管线下相机必须继续喂合成器（编码要它出帧），这里停的是合成器向预览纹理的出帧，
+ * 不是拆掉相机输出；非 GL 管线的该模式本来就不包含预览表面。
+ */
+internal object CameraPreviewOutputPolicy {
+    fun pausePreview(recording: Boolean, mode: CameraCapabilityMode): Boolean =
+        recording && mode == CameraCapabilityMode.ENCODER_ANALYSIS
+
+    fun apply(
+        compositor: CameraGlCompositor?,
+        recording: Boolean,
+        mode: CameraCapabilityMode,
+    ) {
+        compositor?.setPreviewEnabled(!pausePreview(recording, mode))
+    }
 }
 
 internal data class LiveWatermarkQuad(

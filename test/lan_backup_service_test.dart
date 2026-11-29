@@ -12,9 +12,11 @@ import 'package:packing_proof_mobile/models/order_info.dart';
 import 'package:packing_proof_mobile/models/recording_session.dart';
 import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
 import 'package:packing_proof_mobile/platform/contracts/backup_platform.dart';
+import 'package:packing_proof_mobile/platform/device_platform.dart';
 import 'package:packing_proof_mobile/platform/generated/platform_api.g.dart';
 import 'package:packing_proof_mobile/services/lan_backup_service.dart';
 import 'package:packing_proof_mobile/services/lan_backup_discovery_service.dart';
+import 'package:packing_proof_mobile/services/lan_backup_pairing_failure_policy.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -314,6 +316,28 @@ void main() {
       expect(kind!.recoveryAction, entry.value);
       expect(kind.recoveryLabel, isNotEmpty);
     }
+  });
+
+  test('手动上传结果各有一句操作员能看懂的提示', () {
+    const Map<LanBackupManualUploadResult, String> messages =
+        <LanBackupManualUploadResult, String>{
+          LanBackupManualUploadResult.uploading: '已开始上传到电脑',
+          LanBackupManualUploadResult.hostOffline: '主机不在线，请连接主机后重试',
+          LanBackupManualUploadResult.alreadyUploading: '正在上传到电脑',
+          LanBackupManualUploadResult.sourceUnavailable: '本机原片不可用，无法上传',
+        };
+
+    expect(messages.keys.toSet(), LanBackupManualUploadResult.values.toSet());
+    for (final MapEntry<LanBackupManualUploadResult, String> entry
+        in messages.entries) {
+      expect(entry.key.message, entry.value);
+      expect(entry.key.message.endsWith('。'), isFalse, reason: '提示结尾不加句号');
+    }
+    // 上传中卡片自己就显示进度，只有被拦住的情况才弹提示。
+    expect(LanBackupManualUploadResult.uploading.needsToast, isFalse);
+    expect(LanBackupManualUploadResult.alreadyUploading.needsToast, isFalse);
+    expect(LanBackupManualUploadResult.hostOffline.needsToast, isTrue);
+    expect(LanBackupManualUploadResult.sourceUnavailable.needsToast, isTrue);
   });
 
   test('手机历史仅请求当前设备可访问的录像', () {
@@ -898,6 +922,55 @@ void main() {
     await service.dispose();
   });
 
+  test('启动时把存储策略下发给原生平台', () async {
+    final _TrackingBackupPlatform platform = _TrackingBackupPlatform();
+    final LanBackupService service = _testBackupService(platform);
+    addTearDown(service.dispose);
+
+    await service.initialize(
+      autoEnabled: true,
+      unbackedRetention: UnbackedRetentionPolicy.days30,
+      backedRetention: BackedRetentionPolicy.days7,
+    );
+
+    expect(
+      platform.lastInitializeRequest,
+      containsPair('storageMinimumBytes', BackupStoragePolicy.minimumBytes),
+    );
+    expect(
+      platform.lastInitializeRequest,
+      containsPair('storageWarningBytes', BackupStoragePolicy.warningBytes),
+    );
+    expect(
+      platform.lastInitializeRequest,
+      containsPair('storageTargetBytes', BackupStoragePolicy.targetBytes),
+    );
+    expect(
+      platform.lastInitializeRequest,
+      containsPair(
+        'storageDeleteUnbackedOnPressure',
+        BackupStoragePolicy.toNativeRequest()['storageDeleteUnbackedOnPressure'],
+      ),
+    );
+  });
+
+  test('修改空间不足策略会下发给原生平台', () async {
+    final _TrackingBackupPlatform platform = _TrackingBackupPlatform();
+    final LanBackupService service = _testBackupService(platform);
+    addTearDown(service.dispose);
+
+    await service.setRetentionPolicies(
+      unbacked: UnbackedRetentionPolicy.days30,
+      backed: BackedRetentionPolicy.days7,
+      storagePressurePolicy: StoragePressurePolicy.preserveRecording,
+    );
+
+    expect(
+      platform.lastRetentionScheduleRequest,
+      containsPair('storageDeleteUnbackedOnPressure', true),
+    );
+  });
+
   test('存储检查依赖原生变更事件而不主动读取全量任务', () async {
     final _TrackingBackupPlatform platform = _TrackingBackupPlatform();
     final LanBackupService service = _testBackupService(platform);
@@ -1404,6 +1477,8 @@ void main() {
     expect(enrollmentRequest['backupProtocol'], 'mobile-backup-v2');
     expect(enrollmentRequest['enrollmentVersion'], 2);
     expect(enrollmentRequest['authVersion'], 3);
+    // 主机靠平台分配"安卓N/苹果N"昵称，注册请求必须带上它。
+    expect(enrollmentRequest['platform'], currentDevicePlatformId());
   });
 
   test('心跳分配的新昵称会立即显示并持久化', () async {
@@ -1444,6 +1519,299 @@ void main() {
 
     expect(service.snapshot.deviceName, '手机3');
     expect(saved?['deviceName'], '手机3');
+  });
+
+  test('心跳带回的新电脑名与昵称合并成一次写盘并立即生效', () async {
+    final MethodChannel channel = const MethodChannel(
+      'app.packingproof.mobile/lan_backup_heartbeat_computer_name_test',
+    );
+    final List<Map<Object?, Object?>> saved = <Map<Object?, Object?>>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          if (call.method == 'saveConnection') {
+            saved.add(Map<Object?, Object?>.from(call.arguments! as Map));
+          }
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final LanBackupService service = LanBackupService(
+      platform: _TestChannelBackupPlatform(channel),
+    );
+    addTearDown(service.dispose);
+    service.debugSetSnapshotForTesting(
+      LanBackupSnapshot(
+        deviceName: '设备 A1B2C3',
+        endpoint: LanBackupEndpoint(
+          baseUri: Uri.parse('http://192.168.1.20:5280'),
+          accessKey: '',
+          computerId: 'computer-1',
+          computerName: '仓库电脑',
+        ),
+      ),
+    );
+    int notifications = 0;
+    service.addListener(() => notifications++);
+
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":"打包电脑"}',
+    );
+
+    expect(service.snapshot.deviceName, '手机3');
+    expect(service.snapshot.endpoint?.computerName, '打包电脑');
+    // 改名不能带走配对身份和主机地址。
+    expect(service.snapshot.endpoint?.computerId, 'computer-1');
+    expect(
+      service.snapshot.endpoint?.baseUri.toString(),
+      'http://192.168.1.20:5280',
+    );
+    expect(saved, hasLength(1));
+    expect(saved.single['deviceName'], '手机3');
+    expect(saved.single['computerName'], '打包电脑');
+    expect(saved.single['computerId'], 'computer-1');
+    expect(notifications, 1);
+  });
+
+  test('心跳缺少或空白电脑名时保留已存电脑名', () async {
+    final MethodChannel channel = const MethodChannel(
+      'app.packingproof.mobile/lan_backup_heartbeat_absent_name_test',
+    );
+    final List<Map<Object?, Object?>> saved = <Map<Object?, Object?>>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          if (call.method == 'saveConnection') {
+            saved.add(Map<Object?, Object?>.from(call.arguments! as Map));
+          }
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final LanBackupService service = LanBackupService(
+      platform: _TestChannelBackupPlatform(channel),
+    );
+    addTearDown(service.dispose);
+    service.debugSetSnapshotForTesting(
+      LanBackupSnapshot(
+        deviceName: '手机3',
+        endpoint: LanBackupEndpoint(
+          baseUri: Uri.parse('http://192.168.1.20:5280'),
+          accessKey: '',
+          computerId: 'computer-1',
+          computerName: '仓库电脑',
+        ),
+      ),
+    );
+    int notifications = 0;
+    service.addListener(() => notifications++);
+
+    // 旧电脑端不回这个字段，或主机暂时拿不到电脑名。
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3"}',
+    );
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":""}',
+    );
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":"   "}',
+    );
+
+    expect(service.snapshot.endpoint?.computerName, '仓库电脑');
+    expect(saved, isEmpty);
+    expect(notifications, 0);
+  });
+
+  test('心跳电脑名没变化时不重复写盘也不通知', () async {
+    final MethodChannel channel = const MethodChannel(
+      'app.packingproof.mobile/lan_backup_heartbeat_same_name_test',
+    );
+    final List<Map<Object?, Object?>> saved = <Map<Object?, Object?>>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          if (call.method == 'saveConnection') {
+            saved.add(Map<Object?, Object?>.from(call.arguments! as Map));
+          }
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final LanBackupService service = LanBackupService(
+      platform: _TestChannelBackupPlatform(channel),
+    );
+    addTearDown(service.dispose);
+    service.debugSetSnapshotForTesting(
+      LanBackupSnapshot(
+        deviceName: '手机3',
+        endpoint: LanBackupEndpoint(
+          baseUri: Uri.parse('http://192.168.1.20:5280'),
+          accessKey: '',
+          computerId: 'computer-1',
+          computerName: '仓库电脑',
+        ),
+      ),
+    );
+    int notifications = 0;
+    service.addListener(() => notifications++);
+
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":"仓库电脑"}',
+    );
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":"仓库电脑"}',
+    );
+
+    expect(service.snapshot.endpoint?.computerName, '仓库电脑');
+    expect(saved, isEmpty);
+    expect(notifications, 0);
+  });
+
+  test('能力刷新回写连接信息时使用心跳刚更新的电脑名', () async {
+    final MethodChannel channel = const MethodChannel(
+      'app.packingproof.mobile/lan_backup_host_features_name_test',
+    );
+    final List<Map<Object?, Object?>> saved = <Map<Object?, Object?>>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+          if (call.method == 'saveConnection') {
+            saved.add(Map<Object?, Object?>.from(call.arguments! as Map));
+          }
+          if (call.method == 'loadAccessKey') return 'a' * 64;
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final Completer<HttpClientResponse> capabilities =
+        Completer<HttpClientResponse>();
+    final _DeferredCapabilitiesHttpClient client =
+        _DeferredCapabilitiesHttpClient(capabilities);
+    final LanBackupService service = LanBackupService(
+      platform: _TestChannelBackupPlatform(
+        channel,
+        summary: _backupSnapshot(deviceName: '手机3')
+          ..deviceId = 'device-features'
+          ..baseUrl = 'http://192.168.1.20:5280'
+          ..computerId = 'computer-1'
+          ..computerName = '仓库电脑',
+      ),
+      httpClient: client,
+      hostLocator: _FakeHostLocator(null),
+      packageInfoLoader: () async => PackageInfo(
+        appName: 'PackingProof',
+        packageName: 'app.packingproof.mobile',
+        version: '0.5.25',
+        buildNumber: '11040',
+      ),
+    );
+    addTearDown(service.dispose);
+
+    await service.initialize(
+      autoEnabled: true,
+      unbackedRetention: UnbackedRetentionPolicy.days30,
+      backedRetention: BackedRetentionPolicy.days7,
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(client.capabilitiesRequested, isTrue);
+
+    // 能力请求还没回来时，心跳先带来了新电脑名。
+    await service.debugApplyHeartbeatResponseForTesting(
+      '{"assignedDisplayName":"手机3","computerName":"打包电脑"}',
+    );
+    capabilities.complete(
+      _StreamHttpResponse(
+        HttpStatus.ok,
+        '{"features":{"uploadVideoCodec":true}}',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(service.snapshot.endpoint?.computerName, '打包电脑');
+    expect(saved, hasLength(2));
+    // 后写的能力刷新不能把旧电脑名覆盖回磁盘。
+    expect(saved.last['computerName'], '打包电脑');
+  });
+
+  test('连接电脑无响应时给出可执行提示并写诊断日志', () async {
+    final List<({String kind, Map<String, Object?> extra})> logs =
+        <({String kind, Map<String, Object?> extra})>[];
+    final LanBackupService service = LanBackupService(
+      platform: _TrackingBackupPlatform(),
+      httpClient: _ThrowingHttpClient(
+        TimeoutException('Future not completed', const Duration(seconds: 5)),
+      ),
+      wifiConnected: () async => true,
+      isIOS: true,
+      logEvent: (String kind, Map<String, Object?> extra) async {
+        logs.add((kind: kind, extra: extra));
+      },
+    );
+    addTearDown(service.dispose);
+
+    Object? captured;
+    try {
+      await service.connectToHost(Uri.parse('http://192.168.1.20:5280'));
+    } on Object catch (error) {
+      // broad-catch: 测试需要保留任意异常原文，确认它不会泄漏给操作员。
+      captured = error;
+    }
+
+    // 这条 message 就是「连接电脑失败」弹窗里显示的内容：必须是操作员能照做
+    // 的提示，不能是 `TimeoutException after 0:00:05.000000` 这类 Dart 原文。
+    expect(captured, isA<LanBackupConnectionException>());
+    final String message = (captured! as LanBackupConnectionException).message;
+    expect(message, contains('电脑没有响应'));
+    expect(message, contains('本地网络'));
+    expect(message, isNot(contains('TimeoutException')));
+    expect(message, isNot(contains('Future not completed')));
+    expect(service.snapshot.endpoint, isNull);
+
+    final ({String kind, Map<String, Object?> extra}) attempt = logs
+        .firstWhere(
+          (({String kind, Map<String, Object?> extra}) item) =>
+              item.kind == 'computer_connect_attempt',
+        );
+    expect(attempt.extra['address'], '192.168.1.20:5280');
+    expect(attempt.extra.containsKey('platform'), isTrue);
+    expect(attempt.extra['replacement'], isFalse);
+
+    final Map<String, Object?> failed = logs
+        .firstWhere(
+          (({String kind, Map<String, Object?> extra}) item) =>
+              item.kind == 'computer_connect_failed',
+        )
+        .extra;
+    expect(failed['address'], '192.168.1.20:5280');
+    expect(failed['stage'], 'identity');
+    expect(failed['errorType'], 'TimeoutException');
+    expect(failed['elapsedMs'], isA<int>());
+  });
+
+  test('连接电脑被明确回绝时沿用同一句局域网提示', () async {
+    final LanBackupService service = LanBackupService(
+      platform: _TrackingBackupPlatform(),
+      httpClient: _ThrowingHttpClient(const SocketException('目标计算机积极拒绝')),
+      wifiConnected: () async => true,
+      isIOS: false,
+    );
+    addTearDown(service.dispose);
+
+    await expectLater(
+      service.connectToHost(Uri.parse('http://192.168.1.20:5280')),
+      throwsA(
+        isA<LanBackupConnectionException>().having(
+          (LanBackupConnectionException error) => error.message,
+          'message',
+          LanBackupPairingFailurePolicy.socketNotice,
+        ),
+      ),
+    );
   });
 
   test('保存主机拒绝时不写入连接配置', () async {
@@ -2014,8 +2382,11 @@ class _TestChannelBackupPlatform implements BackupNativePlatform {
   }
 
   @override
-  Future<void> requeueJob(String jobId) =>
-      _channel.invokeMethod<void>('retry', <String, Object>{'id': jobId});
+  Future<void> requeueJob(String jobId, {bool manual = false}) =>
+      _channel.invokeMethod<void>('retry', <String, Object>{
+        'id': jobId,
+        'manual': manual,
+      });
 
   @override
   Future<void> cancelJob(String jobId) =>
@@ -2052,6 +2423,13 @@ class _TrackingBackupPlatform extends Fake implements BackupNativePlatform {
       <Map<Object?, Object?>>[];
   final List<List<Map<Object?, Object?>>> enqueuedBatches =
       <List<Map<Object?, Object?>>>[];
+  Map<Object?, Object?>? lastInitializeRequest;
+  Map<Object?, Object?>? lastRetentionScheduleRequest;
+
+  @override
+  Future<void> updateRetentionSchedule(Map<Object?, Object?> request) async {
+    lastRetentionScheduleRequest = request;
+  }
 
   @override
   Future<void> enqueueJobs(List<Map<Object?, Object?>> requests) async {
@@ -2077,8 +2455,10 @@ class _TrackingBackupPlatform extends Fake implements BackupNativePlatform {
   }
 
   @override
-  Future<BackupSummaryDto> initialize(Map<Object?, Object?> request) async =>
-      _backupSnapshot(deviceName: '初始化');
+  Future<BackupSummaryDto> initialize(Map<Object?, Object?> request) async {
+    lastInitializeRequest = request;
+    return _backupSnapshot(deviceName: '初始化');
+  }
 
   @override
   Future<void> setAutoEnabled(bool enabled) async {}
@@ -2231,6 +2611,20 @@ class _SequenceHttpClient extends Fake implements HttpClient {
   void close({bool force = false}) {}
 }
 
+/// 连不上电脑的客户端：把传输异常直接抛给调用方，用来验证提示与诊断日志。
+class _ThrowingHttpClient extends Fake implements HttpClient {
+  _ThrowingHttpClient(this.error);
+
+  final Object error;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) =>
+      Future<HttpClientRequest>.error(error);
+
+  @override
+  void close({bool force = false}) {}
+}
+
 class _CompletedHttpClientRequest extends Fake implements HttpClientRequest {
   _CompletedHttpClientRequest(this.response, {this.onBytes});
 
@@ -2276,6 +2670,37 @@ class _DeferredEnrollmentHttpClient extends Fake implements HttpClient {
     postRequested = true;
     return _DeferredHttpClientRequest(enrollment.future);
   }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _DeferredCapabilitiesHttpClient extends Fake implements HttpClient {
+  _DeferredCapabilitiesHttpClient(this.capabilities);
+
+  final Completer<HttpClientResponse> capabilities;
+  bool capabilitiesRequested = false;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    // 只挂起能力请求；其余探测（/api/node-info）照常返回，心跳路径保持可预期。
+    if (!url.path.endsWith('/api/mobile-backup/capabilities')) {
+      return _CompletedHttpClientRequest(
+        _StreamHttpResponse(
+          HttpStatus.ok,
+          '{"protocol":"packingproof","capabilities":["host","mobile-backup"]}',
+        ),
+      );
+    }
+    capabilitiesRequested = true;
+    return _DeferredHttpClientRequest(capabilities.future);
+  }
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) async =>
+      _CompletedHttpClientRequest(
+        _StreamHttpResponse(HttpStatus.ok, '{"ok":true}'),
+      );
 
   @override
   void close({bool force = false}) {}

@@ -5,11 +5,11 @@ import '../models/lan_backup.dart';
 import '../models/recording_session.dart';
 import '../models/recording_operation_mode.dart';
 
-/// 来源筛选：本地 / 已备份 / 全部，或某台具体设备。
+/// 来源筛选：本地 / 已备份 / 未备份 / 全部，或某台具体设备。
 ///
 /// 电脑端只用一个 `sourceType` 字段区分本机（`pc`）与外接设备（`external`），
 /// 所以"电脑录像"以前会把主机和各从机的录像混在一起；这里改为按设备分开筛。
-enum RecordingSourceFilterKind { all, local, backedUp, device }
+enum RecordingSourceFilterKind { all, local, backedUp, notBackedUp, device }
 
 @immutable
 class RecordingSourceFilter {
@@ -24,6 +24,9 @@ class RecordingSourceFilter {
   const RecordingSourceFilter.backedUp()
     : this._(RecordingSourceFilterKind.backedUp, null);
 
+  const RecordingSourceFilter.notBackedUp()
+    : this._(RecordingSourceFilterKind.notBackedUp, null);
+
   const RecordingSourceFilter.device(String deviceKey)
     : this._(RecordingSourceFilterKind.device, deviceKey);
 
@@ -37,6 +40,7 @@ class RecordingSourceFilter {
     RecordingSourceFilterKind.all => true,
     RecordingSourceFilterKind.local => facts.hasLocalFile,
     RecordingSourceFilterKind.backedUp => facts.backedUp,
+    RecordingSourceFilterKind.notBackedUp => !facts.backedUp,
     RecordingSourceFilterKind.device =>
       facts.sourceDeviceKey != null && facts.sourceDeviceKey == deviceKey,
   };
@@ -100,18 +104,23 @@ typedef RecordingSourceFilterPresentation = ({
 /// 设备项来自当前远端录像，只列出真的有录像的来源；主机（本机）与各从机
 /// 各自一项，不再用"电脑录像"把多台机器混在一起。设备键优先用设备 ID，
 /// 避免同名设备相互串拢。
+///
+/// [rememberedDeviceLabels] 是界面记住的来源设备名：那台设备的录像页被换出、
+/// 当前只加载了别的页时，选中项仍然显示原来的设备名，而不是退化成"其他设备"。
+/// 当前观测到的名字优先，记住的名字只补空缺，设备改名后立即显示新名字。
 RecordingSourceFilterPresentation recordingSourceFilterPresentation({
   required Iterable<RemoteRecording> remoteRecordings,
   required RecordingSourceFilter current,
   String pairedComputerName = '',
+  Map<String, String> rememberedDeviceLabels = const <String, String>{},
 }) {
-  final Map<String, String> labels = <String, String>{};
+  final Map<String, String> observed = <String, String>{};
   for (final RemoteRecording remote in remoteRecordings) {
     final String key = recordingSourceDeviceKey(
       sourceDeviceId: remote.sourceDeviceId,
       sourceDeviceName: remote.sourceDeviceName,
     );
-    labels.putIfAbsent(
+    observed.putIfAbsent(
       key,
       () => recordingSourceDeviceLabel(
         remote,
@@ -119,6 +128,12 @@ RecordingSourceFilterPresentation recordingSourceFilterPresentation({
       ),
     );
   }
+  final Map<String, String> labels = <String, String>{
+    for (final MapEntry<String, String> entry in rememberedDeviceLabels.entries)
+      if (entry.key.trim().isNotEmpty && entry.value.trim().isNotEmpty)
+        entry.key.trim(): entry.value.trim(),
+    ...observed,
+  };
   final List<String> keys = labels.keys.toList()
     ..sort((String a, String b) => labels[a]!.compareTo(labels[b]!));
   return (
@@ -126,6 +141,7 @@ RecordingSourceFilterPresentation recordingSourceFilterPresentation({
       (filter: const RecordingSourceFilter.all(), label: '全部来源'),
       (filter: const RecordingSourceFilter.local(), label: '本地'),
       (filter: const RecordingSourceFilter.backedUp(), label: '已备份'),
+      (filter: const RecordingSourceFilter.notBackedUp(), label: '未备份'),
       for (final String key in keys)
         (filter: RecordingSourceFilter.device(key), label: labels[key]!),
     ],
@@ -205,6 +221,7 @@ String recordingHistorySourceFilterLabel(
   RecordingSourceFilterKind.all => '全部来源',
   RecordingSourceFilterKind.local => '本地',
   RecordingSourceFilterKind.backedUp => '已备份',
+  RecordingSourceFilterKind.notBackedUp => '未备份',
   RecordingSourceFilterKind.device =>
     deviceLabel?.trim().isNotEmpty == true ? deviceLabel!.trim() : '其他设备',
 };

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../models/app_settings.dart';
 import '../app/packing_proof_theme.dart';
@@ -17,16 +18,23 @@ import '../services/order_info_receiver_service.dart';
 import '../services/lan_backup_discovery_service.dart';
 import '../services/lan_backup_service.dart';
 import '../models/work_mode.dart';
+import '../platform/contracts/media_platform.dart';
 import '../platform/platform_capabilities.dart';
+import '../platform/platform_container.dart';
 import '../widgets/about_settings.dart';
+import '../widgets/recording_history_filters.dart';
+import '../widgets/share_options_sheet.dart';
 import '../widgets/two_button_confirm_dialog.dart';
 import '../services/recording_thumbnail_service.dart';
 import '../services/camera_capability_policy.dart';
+import '../services/diagnostics_log_service.dart';
 import '../services/recording_database.dart';
 import '../services/session_repository.dart';
 import '../services/remote_playback_compat.dart';
 import '../services/remote_video_clip_service.dart';
+import '../services/share_file_naming.dart';
 import '../services/system_video_player_service.dart';
+import '../services/video_share_service.dart';
 import 'recordings_history_filter.dart';
 import 'recordings_history_pagination.dart';
 import 'video_playback_screen.dart';
@@ -39,6 +47,7 @@ part 'recordings_device_settings.dart';
 part 'recordings_history_data_coordinator.dart';
 part 'recordings_history_management.dart';
 part 'recordings_order_receiver_settings.dart';
+part 'recordings_playback_launcher.dart';
 part 'recordings_history_widgets.dart';
 
 enum RecordingsScreenMode { history, settings }
@@ -138,7 +147,10 @@ class RecordingsScreen extends StatefulWidget {
     this.orderReceiverSnapshot = const OrderInfoReceiverSnapshot(),
     required this.maxVolumeEnabled,
     this.recordAudioEnabled = true,
-    this.preferredVideoCodec = RecordingVideoCodec.hevc,
+    this.watermarkEnabled = true,
+    this.galleryAutoBackupEnabled = false,
+    this.galleryAutoBackupSupported = false,
+    this.preferredVideoCodec = RecordingVideoCodec.h264,
     this.recordingSpec = RecordingSpecPreset.hd1080p30,
     this.availableRecordingSpecs = const <RecordingSpecPreset>[
       RecordingSpecPreset.hd1080p30,
@@ -154,6 +166,8 @@ class RecordingsScreen extends StatefulWidget {
     this.onRetryOrderReceiver,
     required this.onMaxVolumeEnabledChanged,
     this.onRecordAudioEnabledChanged,
+    this.onWatermarkEnabledChanged,
+    this.onGalleryAutoBackupChanged,
     this.onPreferredVideoCodecChanged,
     this.onRecordingSpecChanged,
     this.onRecordingOrientationChanged,
@@ -171,18 +185,20 @@ class RecordingsScreen extends StatefulWidget {
     this.onDisconnectBackup,
     this.onRetryConnection,
     this.onRetryBackup,
+    this.onUploadRecording,
     this.onLoadBackupJobsForPaths,
     this.onRefreshHistory,
     this.onManagingChanged,
-    this.capabilityMode,
-    this.capabilityStatusText,
-    this.capabilityProbedAtMs = 0,
-    this.showCameraCapabilityCard = false,
-    this.onRetryCapabilityProbe,
+    this.cameraCapability,
+    this.scanBeepEnabled = false,
+    this.scanQrCodes = false,
+    this.onScanBeepEnabledChanged,
+    this.onScanQrCodesChanged,
     this.unbackedRetention = UnbackedRetentionPolicy.days30,
     this.backedRetention = BackedRetentionPolicy.days7,
     this.returnUnbackedRetention = UnbackedRetentionPolicy.days3,
     this.returnBackedRetention = BackedRetentionPolicy.days1,
+    this.storagePressurePolicy = StoragePressurePolicy.defaultValue,
     this.onBackupRetentionChanged,
     this.onLoadRemoteRecordings,
     this.onLoadLocalRecordings,
@@ -202,6 +218,8 @@ class RecordingsScreen extends StatefulWidget {
     this.onConnectBackupHost,
     this.backupHostDiscovery,
     this.onScanSearch,
+    this.autoOpenCleanup = false,
+    this.onCleanupOpened,
     this.externalSearchQuery = '',
     this.active = true,
     this.focusBackupRevision = 0,
@@ -218,6 +236,9 @@ class RecordingsScreen extends StatefulWidget {
   final OrderInfoReceiverSnapshot orderReceiverSnapshot;
   final bool maxVolumeEnabled;
   final bool recordAudioEnabled;
+  final bool watermarkEnabled;
+  final bool galleryAutoBackupEnabled;
+  final bool galleryAutoBackupSupported;
   final RecordingVideoCodec preferredVideoCodec;
   final RecordingSpecPreset recordingSpec;
   final List<RecordingSpecPreset> availableRecordingSpecs;
@@ -232,6 +253,8 @@ class RecordingsScreen extends StatefulWidget {
   final Future<void> Function()? onRetryOrderReceiver;
   final Future<void> Function(bool enabled) onMaxVolumeEnabledChanged;
   final Future<void> Function(bool enabled)? onRecordAudioEnabledChanged;
+  final Future<void> Function(bool enabled)? onWatermarkEnabledChanged;
+  final Future<bool> Function(bool enabled)? onGalleryAutoBackupChanged;
   final Future<void> Function(RecordingVideoCodec codec)?
   onPreferredVideoCodecChanged;
   final Future<void> Function(RecordingSpecPreset spec)? onRecordingSpecChanged;
@@ -251,24 +274,30 @@ class RecordingsScreen extends StatefulWidget {
   final Future<void> Function()? onDisconnectBackup;
   final Future<void> Function()? onRetryConnection;
   final Future<void> Function(String jobId)? onRetryBackup;
+
+  /// 手动上传一条录像；播放页据此提供「点按上传」入口。
+  final Future<LanBackupManualUploadResult> Function(RecordingSession session)?
+  onUploadRecording;
   final Future<LanBackupJobsByPaths> Function(Iterable<String> paths)?
   onLoadBackupJobsForPaths;
   final Future<void> Function()? onRefreshHistory;
   final ValueChanged<bool>? onManagingChanged;
-  final CameraCapabilityMode? capabilityMode;
-  final String? capabilityStatusText;
-  final int capabilityProbedAtMs;
-  final bool showCameraCapabilityCard;
-  final VoidCallback? onRetryCapabilityProbe;
+  final CameraCapabilitySettings? cameraCapability;
+  final bool scanBeepEnabled;
+  final bool scanQrCodes;
+  final Future<void> Function(bool enabled)? onScanBeepEnabledChanged;
+  final Future<void> Function(bool enabled)? onScanQrCodesChanged;
   final UnbackedRetentionPolicy unbackedRetention;
   final BackedRetentionPolicy backedRetention;
   final UnbackedRetentionPolicy returnUnbackedRetention;
   final BackedRetentionPolicy returnBackedRetention;
+  final StoragePressurePolicy storagePressurePolicy;
   final Future<void> Function({
     required UnbackedRetentionPolicy unbacked,
     required BackedRetentionPolicy backed,
     required UnbackedRetentionPolicy returnUnbacked,
     required BackedRetentionPolicy returnBacked,
+    required StoragePressurePolicy storagePressurePolicy,
   })?
   onBackupRetentionChanged;
   final Future<RemoteRecordingPage> Function({
@@ -324,6 +353,10 @@ class RecordingsScreen extends StatefulWidget {
   onConnectBackupHost;
   final LanBackupHostDiscovery? backupHostDiscovery;
   final VoidCallback? onScanSearch;
+
+  /// 由首页的空间不足横幅发起：本页打开后自动进入「录像清理」二级页。
+  final bool autoOpenCleanup;
+  final VoidCallback? onCleanupOpened;
   final String externalSearchQuery;
   final bool active;
   final int focusBackupRevision;
@@ -339,7 +372,8 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     with
         _RecordingsBackupCoordinator,
         _RecordingsHistoryDataCoordinator,
-        _RecordingsHistoryManagement {
+        _RecordingsHistoryManagement,
+        _RecordingsPlaybackLauncher {
   @override
   int _historyPageSize = 5;
   static final RecordingThumbnailService _thumbnailService =
@@ -350,6 +384,8 @@ class _RecordingsScreenState extends State<RecordingsScreen>
   late bool _orderSpeechEnabled;
   late bool _maxVolumeEnabled;
   late bool _recordAudioEnabled;
+  late bool _watermarkEnabled;
+  late bool _galleryAutoBackupEnabled;
   late RecordingVideoCodec _preferredVideoCodec;
   late RecordingSpecPreset _recordingSpec;
   late RecordingOrientation _recordingOrientation;
@@ -361,6 +397,7 @@ class _RecordingsScreenState extends State<RecordingsScreen>
   late BackedRetentionPolicy _backedRetention;
   late UnbackedRetentionPolicy _returnUnbackedRetention;
   late BackedRetentionPolicy _returnBackedRetention;
+  late StoragePressurePolicy _storagePressurePolicy;
   late Set<int> _hiddenRemoteIds;
   Timer? _remoteSearchTimer;
   final TextEditingController _searchController = TextEditingController();
@@ -419,11 +456,14 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     _orderSpeechEnabled = widget.orderSpeechEnabled;
     _maxVolumeEnabled = widget.maxVolumeEnabled;
     _recordAudioEnabled = widget.recordAudioEnabled;
+    _watermarkEnabled = widget.watermarkEnabled;
+    _galleryAutoBackupEnabled = widget.galleryAutoBackupEnabled;
     _preferredVideoCodec = widget.preferredVideoCodec;
     _recordingSpec = widget.recordingSpec;
     _recordingOrientation = widget.recordingOrientation;
     _minimumBarcodeLength = widget.minimumBarcodeLength;
     _historyPageSize = widget.historyPageSize;
+    if (widget.autoOpenCleanup) _scheduleAutoOpenCleanup();
     if (_systemVideoPlayerSupported) {
       unawaited(_loadDeviceDecodeSupport());
     }
@@ -434,6 +474,8 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     _backedRetention = widget.backedRetention;
     _returnUnbackedRetention = widget.returnUnbackedRetention;
     _returnBackedRetention = widget.returnBackedRetention;
+    _storagePressurePolicy = widget.storagePressurePolicy;
+    _storagePressurePolicy = widget.storagePressurePolicy;
     _hiddenRemoteIds = Set<int>.of(widget.hiddenRemoteRecordingIds);
     _applyExternalSearch(widget.externalSearchQuery);
     _attachBackupSnapshotListener();
@@ -463,6 +505,9 @@ class _RecordingsScreenState extends State<RecordingsScreen>
   @override
   void didUpdateWidget(covariant RecordingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.autoOpenCleanup && !oldWidget.autoOpenCleanup) {
+      _scheduleAutoOpenCleanup();
+    }
     final bool sessionsChanged = !_sameSessionSnapshot(
       oldWidget.sessions,
       widget.sessions,
@@ -487,6 +532,8 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     _orderSpeechEnabled = widget.orderSpeechEnabled;
     _maxVolumeEnabled = widget.maxVolumeEnabled;
     _recordAudioEnabled = widget.recordAudioEnabled;
+    _watermarkEnabled = widget.watermarkEnabled;
+    _galleryAutoBackupEnabled = widget.galleryAutoBackupEnabled;
     _preferredVideoCodec = widget.preferredVideoCodec;
     _recordingSpec = widget.recordingSpec;
     _recordingOrientation = widget.recordingOrientation;
@@ -665,6 +712,23 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     await widget.onRecordAudioEnabledChanged?.call(enabled);
   }
 
+  Future<void> _setWatermarkEnabled(bool enabled) async {
+    if (_watermarkEnabled == enabled) {
+      return;
+    }
+    setState(() => _watermarkEnabled = enabled);
+    await widget.onWatermarkEnabledChanged?.call(enabled);
+  }
+
+  Future<bool> _setGalleryAutoBackupEnabled(bool enabled) async {
+    final bool accepted =
+        await widget.onGalleryAutoBackupChanged?.call(enabled) ?? false;
+    if (accepted && mounted && _galleryAutoBackupEnabled != enabled) {
+      setState(() => _galleryAutoBackupEnabled = enabled);
+    }
+    return accepted;
+  }
+
   Future<void> _setPreferredVideoCodec(RecordingVideoCodec codec) async {
     if (_preferredVideoCodec == codec) {
       return;
@@ -715,13 +779,18 @@ class _RecordingsScreenState extends State<RecordingsScreen>
 
   Future<void> _setUnbackedRetention(UnbackedRetentionPolicy value) async {
     setState(() => _unbackedRetention = value);
-    await widget.onBackupRetentionChanged?.call(
-      unbacked: value,
-      backed: _backedRetention,
-      returnUnbacked: _returnUnbackedRetention,
-      returnBacked: _returnBackedRetention,
-    );
+    await _applyBackupRetention();
   }
+
+  /// 四个保留期与空间不足策略共用一次下发，避免各写一遍参数。
+  Future<void> _applyBackupRetention() async =>
+      widget.onBackupRetentionChanged?.call(
+        unbacked: _unbackedRetention,
+        backed: _backedRetention,
+        returnUnbacked: _returnUnbackedRetention,
+        returnBacked: _returnBackedRetention,
+        storagePressurePolicy: _storagePressurePolicy,
+      );
 
   Future<void> _setBackedRetention(BackedRetentionPolicy value) async {
     if (value == BackedRetentionPolicy.immediately) {
@@ -737,34 +806,24 @@ class _RecordingsScreenState extends State<RecordingsScreen>
       if (confirmed != true || !mounted) return;
     }
     setState(() => _backedRetention = value);
-    await widget.onBackupRetentionChanged?.call(
-      unbacked: _unbackedRetention,
-      backed: value,
-      returnUnbacked: _returnUnbackedRetention,
-      returnBacked: _returnBackedRetention,
-    );
+    await _applyBackupRetention();
   }
 
   Future<void> _setReturnUnbackedRetention(
     UnbackedRetentionPolicy value,
   ) async {
     setState(() => _returnUnbackedRetention = value);
-    await widget.onBackupRetentionChanged?.call(
-      unbacked: _unbackedRetention,
-      backed: _backedRetention,
-      returnUnbacked: value,
-      returnBacked: _returnBackedRetention,
-    );
+    await _applyBackupRetention();
   }
 
   Future<void> _setReturnBackedRetention(BackedRetentionPolicy value) async {
     setState(() => _returnBackedRetention = value);
-    await widget.onBackupRetentionChanged?.call(
-      unbacked: _unbackedRetention,
-      backed: _backedRetention,
-      returnUnbacked: _returnUnbackedRetention,
-      returnBacked: value,
-    );
+    await _applyBackupRetention();
+  }
+
+  Future<void> _setStoragePressurePolicy(StoragePressurePolicy value) async {
+    setState(() => _storagePressurePolicy = value);
+    await _applyBackupRetention();
   }
 
   Future<void> _updateSession(RecordingSession updated) async {
@@ -806,11 +865,21 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     _onSearchChanged(value);
   }
 
+  void _clearSearch() {
+    _searchController.clear();
+    setState(() {
+      _query = '';
+      _historyPage = 0;
+    });
+    unawaited(_loadRemote(reset: true, pageNumber: 1, prefetchNext: true));
+  }
+
   /// 来源筛选项与当前显示名，筛选按钮与筛选面板共用。
   RecordingSourceFilterPresentation get _sourceFilterPresentation =>
       recordingSourceFilterPresentation(
         remoteRecordings: _remoteRecordings,
         current: _sourceFilter,
+        rememberedDeviceLabels: _rememberedSourceDeviceLabels,
         pairedComputerName: _backupSnapshot.endpoint?.computerName ?? '',
       );
 
@@ -973,6 +1042,15 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     unawaited(_loadLocal(reset: true, pageNumber: 1, prefetchNext: true));
   }
 
+  /// 首页空间不足横幅点了「去设置」：本页出现后自动推开「录像清理」。
+  void _scheduleAutoOpenCleanup() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onCleanupOpened?.call();
+      unawaited(_openCleanupSettingsPage());
+    });
+  }
+
   Future<void> _showNextHistoryPage(int pageCount) async {
     final RecordingHistoryNextPagePlan? plan = recordingHistoryNextPagePlan(
       currentPage: _historyPage,
@@ -1114,7 +1192,15 @@ class _RecordingsScreenState extends State<RecordingsScreen>
       },
       child: Scaffold(
         appBar: AppBar(
-          automaticallyImplyLeading: !widget.embedded,
+          automaticallyImplyLeading: !widget.embedded && !_managing,
+          leading: _managing
+              ? IconButton(
+                  key: const Key('exit-managing-appbar-button'),
+                  tooltip: '退出管理',
+                  onPressed: _toggleManaging,
+                  icon: const Icon(Icons.close_rounded),
+                )
+              : null,
           title: _managing
               ? Text('已选 ${_selectedIds.length} 项')
               : historyMode
@@ -1125,10 +1211,21 @@ class _RecordingsScreenState extends State<RecordingsScreen>
               : const Text('设置'),
           actions: <Widget>[
             if (_managing)
-              OutlinedButton(
-                key: const Key('finish-managing-appbar-button'),
-                onPressed: _toggleManaging,
-                child: const Text('完成'),
+              TextButton(
+                key: const Key('select-all-recordings-button'),
+                onPressed: currentPageSessions.isEmpty
+                    ? null
+                    : () => _toggleSelectAllCurrentPage(pagination.items),
+                child: Text(
+                  currentPageSessions.isNotEmpty &&
+                          _selectedIds.containsAll(
+                            currentPageSessions.map(
+                              (RecordingSession item) => item.id,
+                            ),
+                          )
+                      ? '取消全选'
+                      : '全选本页',
+                ),
               ),
           ],
         ),
@@ -1239,84 +1336,29 @@ class _RecordingsScreenState extends State<RecordingsScreen>
                       ],
                     ),
                     const SizedBox(height: 10),
-                    SearchBar(
-                      key: const Key('recording-search'),
-                      controller: _searchController,
-                      hintText: '搜索面单号或日期',
-                      leading: const Icon(Icons.search_rounded),
-                      trailing: <Widget>[
-                        IconButton(
-                          key: const Key('scan-search-button'),
-                          tooltip: '扫描条码搜索',
-                          onPressed: widget.onScanSearch,
-                          icon: const Icon(Icons.qr_code_scanner_rounded),
-                        ),
-                        IconButton(
-                          key: const Key('paste-search-button'),
-                          tooltip: '粘贴搜索内容',
-                          onPressed: _pasteSearch,
-                          icon: const Icon(Icons.content_paste_rounded),
-                        ),
-                        if (_query.isNotEmpty)
-                          IconButton(
-                            tooltip: '清除搜索',
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() {
-                                _query = '';
-                                _historyPage = 0;
-                              });
-                              unawaited(
-                                _loadRemote(
-                                  reset: true,
-                                  pageNumber: 1,
-                                  prefetchNext: true,
-                                ),
-                              );
-                            },
-                            icon: const Icon(Icons.close_rounded),
-                          ),
-                      ],
-                      onChanged: _onSearchChanged,
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: <Widget>[
-                        FilterChip(
-                          key: const Key('recording-source-filter'),
-                          avatar: const Icon(
-                            Icons.filter_alt_rounded,
-                            size: 18,
-                          ),
-                          label: Text(
-                            [
-                              _sourceFilterPresentation.label,
-                              if (_operationFilter != null)
-                                _operationFilter!.label,
-                            ].join(' · '),
-                          ),
-                          selected:
-                              _sourceFilter.kind !=
-                                  RecordingSourceFilterKind.all ||
-                              _operationFilter != null,
-                          showCheckmark: false,
-                          onSelected: (_) => _showSourceFilter(),
-                        ),
-                        FilterChip(
-                          key: const Key('recording-date-filter'),
-                          avatar: const Icon(
-                            Icons.calendar_month_rounded,
-                            size: 18,
-                          ),
-                          label: Text(_dateFilterLabel),
-                          selected:
-                              _datePreset != RecordingHistoryDatePreset.all,
-                          showCheckmark: false,
-                          onSelected: (_) => _showDateFilter(),
-                        ),
-                      ],
+                    RecordingHistoryFilters(
+                      searchController: _searchController,
+                      hasQuery: _query.isNotEmpty,
+                      onSearchChanged: _onSearchChanged,
+                      onPasteSearch: _pasteSearch,
+                      onClearSearch: _clearSearch,
+                      onScan: widget.onScanSearch,
+                      source: (
+                        label: [
+                          _sourceFilterPresentation.label,
+                          if (_operationFilter != null) _operationFilter!.label,
+                        ].join(' · '),
+                        selected:
+                            _sourceFilter.kind !=
+                                RecordingSourceFilterKind.all ||
+                            _operationFilter != null,
+                        onPressed: _showSourceFilter,
+                      ),
+                      date: (
+                        label: _dateFilterLabel,
+                        selected: _datePreset != RecordingHistoryDatePreset.all,
+                        onPressed: _showDateFilter,
+                      ),
                     ),
                   ],
                 ),
@@ -1382,138 +1424,16 @@ class _RecordingsScreenState extends State<RecordingsScreen>
                       hideSourceChip: !hasOtherDeviceRecordings,
                       sourceChipOnSecondaryRow: _managing && item.local == null,
                       onTap: () async {
-                        if (_managing) {
-                          _toggleSelection(session.id);
-                          return;
-                        }
-                        FocusManager.instance.primaryFocus?.unfocus();
-                        final String? watermarkBlockMessage =
-                            recordingWatermarkPlaybackBlockMessage(
-                              session,
-                              localAvailable:
-                                  item.local != null && localAvailable,
-                            );
-                        if (watermarkBlockMessage != null) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(watermarkBlockMessage)),
-                          );
-                          return;
-                        }
-                        if (unavailable) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('录像已清理或文件不存在，无法播放')),
-                          );
-                          return;
-                        }
-                        RecordingSession playbackSession = session;
-                        if (localAvailable) {
-                          final Future<RecordingSession> Function(
-                            String sessionId,
-                          )?
-                          prepare = widget.onPrepareLocalPlayback;
-                          if (prepare == null) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('暂时无法准备独立录像文件')),
-                            );
-                            return;
-                          }
-                          try {
-                            playbackSession = await prepare(session.id);
-                          } on RecordingFilePreparationException {
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('暂时无法准备独立录像文件')),
-                            );
-                            return;
-                          } on Object {
-                            // broad-catch: 所有文件准备失败都转换成同一用户提示
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('暂时无法准备独立录像文件')),
-                            );
-                            return;
-                          }
-                        }
-                        Uri? resolvedRemoteUri;
-                        if (!localAvailable &&
-                            remoteAvailable &&
-                            item.remote != null) {
-                          final Future<Uri?> Function(Uri remoteUri)? resolver =
-                              widget.onResolveRemoteUri;
-                          final Uri? currentRemoteUri = resolver == null
-                              ? item.remote!.playUri
-                              : await resolver(item.remote!.playUri);
-                          if (!context.mounted) return;
-                          if (currentRemoteUri == null) {
-                            // 电脑换了身份或重装过时，旧配对凭据已经作废，
-                            // 这时提示"离线"会让人反复重试；要直接让他重新连接。
-                            final bool needsRepair =
-                                widget.remoteConnectionNeedsRepair?.call() ??
-                                false;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  needsRepair
-                                      ? '这台电脑的配对已失效，请在电脑备份里重新连接'
-                                      : '暂时连不上电脑，请确认电脑端程序仍在运行后重试',
-                                ),
-                              ),
-                            );
-                            return;
-                          }
-                          final VideoDecodeSupport? decodeSupport =
-                              await SystemVideoPlayerService()
-                                  .getVideoDecodeSupport();
-                          resolvedRemoteUri =
-                              RemotePlaybackCompat.resolvePlaybackUri(
-                                currentRemoteUri,
-                                decodeSupport: decodeSupport,
-                                videoCodec: item.remote!.videoCodec,
-                              );
-                        }
-                        if (!context.mounted) return;
-                        final bool?
-                        deleted = await Navigator.of(context).push<bool>(
-                          MaterialPageRoute<bool>(
-                            builder: (BuildContext context) =>
-                                VideoPlaybackScreen(
-                                  session: playbackSession,
-                                  onSessionUpdated: _updateSession,
-                                  onDelete: item.local == null
-                                      ? null
-                                      : () => widget.onDeleteSessions(<String>{
-                                          item.local!.id,
-                                        }),
-                                  remoteUri: localAvailable
-                                      ? null
-                                      : remoteAvailable
-                                      ? resolvedRemoteUri
-                                      : null,
-                                  remoteVideoId: localAvailable
-                                      ? null
-                                      : remoteAvailable
-                                      ? item.remote?.id
-                                      : null,
-                                  remoteHeaders: widget.remotePlaybackHeaders,
-                                  backedUpOffline: completedBackupJob != null,
-                                  sourceLabel: _recordingSourceLabel(item),
-                                  backedUp:
-                                      (remoteAvailable &&
-                                          _isRemoteFromThisDevice(
-                                            item.remote!,
-                                          )) ||
-                                      completedBackupJob != null,
-                                  remoteClipService: localAvailable
-                                      ? null
-                                      : item.remote == null
-                                      ? null
-                                      : widget.remoteClipServiceFactory?.call(
-                                          resolvedRemoteUri!,
-                                        ),
-                                  networkDiagnosticsLoader:
-                                      widget.onNetworkDiagnostics,
-                                ),
-                          ),
+                        final bool? deleted = await _openRecordingPlayback(
+                          context: context,
+                          item: item,
+                          session: session,
+                          localAvailable: localAvailable,
+                          remoteAvailable: remoteAvailable,
+                          completedBackupJob: completedBackupJob,
+                          backupJob: backupJob,
+                          unavailable: unavailable,
+                          onSessionUpdated: _updateSession,
                         );
                         if (deleted == true && mounted && item.local != null) {
                           final Set<int> hiddenIds = <int>{
@@ -1567,65 +1487,62 @@ class _RecordingsScreenState extends State<RecordingsScreen>
                       top: BorderSide(color: colors.outlineVariant),
                     ),
                   ),
-                  padding: const EdgeInsets.fromLTRB(18, 8, 18, 14),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                  child: Row(
                     children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          if (currentPageSessions.isNotEmpty)
-                            OutlinedButton(
-                              key: const Key('select-all-recordings-button'),
-                              onPressed: () => _toggleSelectAllCurrentPage(
-                                currentPageSessions,
-                              ),
-                              child: Text(
-                                _selectedIds.containsAll(
-                                      currentPageSessions.map(
-                                        (RecordingSession item) => item.id,
-                                      ),
-                                    )
-                                    ? '取消全选'
-                                    : '全选本页',
-                              ),
-                            ),
-                          const Spacer(),
-                          OutlinedButton(
-                            key: const Key('finish-managing-button'),
-                            onPressed: _toggleManaging,
-                            child: const Text('完成'),
-                          ),
-                        ],
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          key: const Key('copy-selected-tracking-numbers'),
+                          onPressed: _selectedIds.isEmpty || _sharingSelection
+                              ? null
+                              : _copySelectedTrackingNumbers,
+                          style: _manageBarButtonStyle(),
+                          icon: const Icon(Icons.copy_rounded, size: 18),
+                          label: const Text('复制单号'),
+                        ),
                       ),
-                      const SizedBox(height: 6),
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: FilledButton.tonalIcon(
-                              key: const Key('copy-selected-tracking-numbers'),
-                              onPressed: _selectedIds.isEmpty
-                                  ? null
-                                  : _copySelectedTrackingNumbers,
-                              icon: const Icon(Icons.copy_rounded),
-                              label: const Text('复制单号'),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          key: const Key('share-selected-recordings'),
+                          onPressed: _selectedIds.isEmpty || _sharingSelection
+                              ? null
+                              : _shareSelected,
+                          style: _manageBarButtonStyle(),
+                          icon: _sharingSelection
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.ios_share_rounded, size: 18),
+                          label: Text(_shareProgressLabel ?? '分享'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const Key('delete-selected-recordings'),
+                          onPressed: _selectedIds.isEmpty || _sharingSelection
+                              ? null
+                              : _deleteSelected,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: colors.error,
+                            foregroundColor: colors.onError,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            visualDensity: VisualDensity.compact,
+                            textStyle: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: FilledButton.icon(
-                              key: const Key('delete-selected-recordings'),
-                              onPressed: _selectedIds.isEmpty
-                                  ? null
-                                  : _deleteSelected,
-                              style: FilledButton.styleFrom(
-                                backgroundColor: colors.error,
-                                foregroundColor: colors.onError,
-                              ),
-                              icon: const Icon(Icons.delete_outline_rounded),
-                              label: const Text('删除'),
-                            ),
+                          icon: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 18,
                           ),
-                        ],
+                          label: const Text('删除'),
+                        ),
                       ),
                     ],
                   ),
@@ -1636,3 +1553,10 @@ class _RecordingsScreenState extends State<RecordingsScreen>
     );
   }
 }
+
+/// 管理栏三枚动作按钮共用的紧凑样式：窄屏下也要放得下「复制单号」。
+ButtonStyle _manageBarButtonStyle() => FilledButton.styleFrom(
+  padding: const EdgeInsets.symmetric(horizontal: 8),
+  visualDensity: VisualDensity.compact,
+  textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+);

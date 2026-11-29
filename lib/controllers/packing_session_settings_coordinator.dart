@@ -7,10 +7,10 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
   Future<void> retryInitialize();
   Future<void> _beginMaxVolumeIfNeeded();
   Future<void> _disableMaxVolume();
+  Future<void> _syncCameraPreferenceForOperationMode();
 
   @override
   WorkMode _workMode = WorkMode.continuousScan;
-  @override
   RecordingOperationMode _operationMode = RecordingOperationMode.shipping;
   @override
   bool _speechEnabled = true;
@@ -18,9 +18,12 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
   bool _orderSpeechEnabled = true;
   bool _maxVolumeEnabled = true;
   bool _recordAudioEnabled = true;
+
+  /// 关闭后既不在预览里画水印，也不给成片烧录水印；默认开启。
+  bool _watermarkEnabled = true;
   bool _manualTrackingValidationEnabled = true;
   @override
-  RecordingVideoCodec _preferredVideoCodec = RecordingVideoCodec.hevc;
+  RecordingVideoCodec _preferredVideoCodec = RecordingVideoCodec.h264;
   RecordingSpecPreset _recordingSpec = RecordingSpecPreset.hd1080p30;
   List<RecordingSpecPreset> _availableRecordingSpecs =
       const <RecordingSpecPreset>[
@@ -31,8 +34,14 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
   @override
   int _minimumBarcodeLength = AppSettings.defaultMinimumBarcodeLength;
   int _historyPageSize = AppSettings.defaultHistoryPageSize;
+  @override
+  bool _scanBeepEnabled = false;
+  @override
+  bool _scanQrCodes = false;
 
   bool get orderSpeechEnabled => _orderSpeechEnabled;
+  bool get scanBeepEnabled => _scanBeepEnabled;
+  bool get scanQrCodes => _scanQrCodes;
   bool get manualTrackingValidationEnabled => _manualTrackingValidationEnabled;
 
   Future<void> setManualTrackingValidationEnabled(bool enabled) async {
@@ -40,6 +49,20 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
     _manualTrackingValidationEnabled = enabled;
     notifyListeners();
     await _repository.saveManualTrackingValidationEnabled(enabled);
+  }
+
+  Future<void> setScanBeepEnabled(bool enabled) async {
+    if (_scanBeepEnabled == enabled) return;
+    _scanBeepEnabled = enabled;
+    notifyListeners();
+    await _repository.saveScanBeepEnabled(enabled);
+  }
+
+  Future<void> setScanQrCodes(bool enabled) async {
+    if (_scanQrCodes == enabled) return;
+    _scanQrCodes = enabled;
+    notifyListeners();
+    await _repository.saveScanQrCodes(enabled);
   }
 
   Future<void> setWorkMode(WorkMode mode) async {
@@ -51,14 +74,20 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
     await _repository.saveWorkMode(mode);
   }
 
+  @override
   Future<void> setOperationMode(RecordingOperationMode mode) async {
-    if (_operationMode == mode || isWorking || isBusy) {
+    // 操作模式选择不依赖相机就绪；初始化期间先更新并保存选择，相机同步仍由
+    // _syncCameraPreferenceForOperationMode 根据 isBusy 自行跳过。
+    if (_operationMode == mode ||
+        isRecording ||
+        (isBusy && _phase != PackingSessionPhase.initializing)) {
       return;
     }
     _operationMode = mode;
     notifyListeners();
     _speechService.enqueue(_speechForOperationMode(mode));
     await _repository.saveOperationMode(mode);
+    await _syncCameraPreferenceForOperationMode();
   }
 
   SpeechPrompt _speechForOperationMode(RecordingOperationMode mode) =>
@@ -109,6 +138,55 @@ mixin _PackingSessionSettingsCoordinator on _PackingSessionPairingCoordinator {
       unawaited(_requestRecordingAudioPermission());
     }
     await _repository.saveRecordAudioEnabled(enabled);
+  }
+
+  /// 水印由相机在采集时烧录，所以切换后要重建相机；
+  /// 正在录制的片段会先正常保存结束，与切换编码/方向的处理一致。
+  Future<void> setWatermarkEnabled(bool enabled) async {
+    if (_watermarkEnabled == enabled) {
+      return;
+    }
+    _watermarkEnabled = enabled;
+    unawaited(
+      _runtimeLog.log(
+        kind: 'watermark_flag',
+        extra: <String, Object?>{'where': 'user_toggle', 'after': enabled},
+      ),
+    );
+    notifyListeners();
+    await _repository.saveWatermarkEnabled(enabled);
+    if (_supportsNativeCamera && _phase != PackingSessionPhase.saving) {
+      if (isWorking) {
+        await stopWork();
+      }
+      await retryInitialize();
+      unawaited(
+        _runtimeLog.log(
+          kind: 'watermark_flag',
+          extra: <String, Object?>{
+            'where': 'toggle_reinit_done',
+            'flag': _watermarkEnabled,
+          },
+        ),
+      );
+      // 相机初始化会从设置文件回填这个开关（见 _initializeCamera）。如果在途的那次
+      // 初始化是在我们存盘之前读的配置，就会把刚关掉的水印又打开 —— 预览会跟着
+      // 显示水印，而成片里没有（录制走的是存盘后的值）。重建完按用户意图确认一次。
+      if (_watermarkEnabled != enabled) {
+        unawaited(
+          _runtimeLog.log(
+            kind: 'watermark_flag',
+            extra: <String, Object?>{
+              'where': 'toggle_reassert',
+              'before': _watermarkEnabled,
+              'after': enabled,
+            },
+          ),
+        );
+        _watermarkEnabled = enabled;
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> setPreferredVideoCodec(RecordingVideoCodec codec) async {

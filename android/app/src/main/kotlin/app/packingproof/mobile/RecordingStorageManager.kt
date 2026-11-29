@@ -5,22 +5,22 @@ import android.os.StatFs
 import org.json.JSONObject
 import java.time.Instant
 
+private const val STORAGE_LOG_TAG = "RecordingStorage"
+
 internal object RecordingStoragePolicy {
-    const val WARNING_BYTES = 3L * 1024 * 1024 * 1024
-    const val MINIMUM_BYTES = 2L * 1024 * 1024 * 1024
-    const val TARGET_BYTES = 3L * 1024 * 1024 * 1024
-    val STORAGE_ATTESTATION_FRESHNESS = java.time.Duration.ofMinutes(5)
     private val HEX_64 = Regex("^[0-9a-fA-F]{64}$")
 
-    fun needsWarning(availableBytes: Long): Boolean = availableBytes < WARNING_BYTES
-    fun needsReclaim(availableBytes: Long): Boolean = availableBytes < MINIMUM_BYTES
+    fun needsWarning(availableBytes: Long, policy: BackupStoragePolicy): Boolean =
+        availableBytes < policy.warningBytes
 
-    fun isFreshAttestation(value: String): Boolean = runCatching {
-        val age = java.time.Duration.between(Instant.parse(value), Instant.now()).abs()
-        age <= STORAGE_ATTESTATION_FRESHNESS
-    }.getOrDefault(false)
+    fun needsReclaim(availableBytes: Long, policy: BackupStoragePolicy): Boolean =
+        availableBytes < policy.minimumBytes
 
-    fun isVerifiedCandidate(candidate: RecordingStorageCandidate): Boolean =
+    /**
+     * 证明字段齐备，只差“刚向电脑确认过”这一步。空间回收用它挑出值得重新向电脑
+     * 确认的录像，避免对证明不完整的录像发起网络确认。
+     */
+    fun hasCompleteProof(candidate: RecordingStorageCandidate): Boolean =
         candidate.generation.isNotBlank() &&
             candidate.filePath.isNotBlank() &&
             candidate.destinationComputerId.isNotBlank() &&
@@ -44,13 +44,35 @@ internal object RecordingStoragePolicy {
             candidate.sessionIds.single().isNotBlank() &&
             candidate.totalBytes > 0 &&
             candidate.lastModified > 0 &&
-            candidate.lastAttestedAt?.let(RecordingStoragePolicy::isFreshAttestation) == true &&
             candidate.localDeletedAt == null
+
+    fun isVerifiedCandidate(
+        candidate: RecordingStorageCandidate,
+    ): Boolean =
+        hasCompleteProof(candidate) &&
+            candidate.lastAttestedAt != null
+
+    /**
+     * 「优先继续录制」兜底删除的准入条件：允许没有电脑回执，但只碰已经落盘、不在上传
+     * 或等待上传中的单会话录像，避免删掉正在写或正在传的文件。
+     */
+    fun canReclaimWithoutProof(candidate: RecordingStorageCandidate): Boolean =
+        candidate.generation.isNotBlank() &&
+            candidate.filePath.isNotBlank() &&
+            candidate.state in UNBACKED_RECLAIMABLE_STATES &&
+            candidate.sessionIds.size == 1 &&
+            candidate.sessionIds.single().isNotBlank() &&
+            candidate.totalBytes > 0 &&
+            candidate.lastModified > 0 &&
+            candidate.localDeletedAt == null
+
+    private val UNBACKED_RECLAIMABLE_STATES =
+        setOf("completed", "failed", "paused", "pending")
 
     fun verifiedCandidates(
         candidates: List<RecordingStorageCandidate>,
     ): List<RecordingStorageCandidate> = candidates
-        .filter(::isVerifiedCandidate)
+        .filter { isVerifiedCandidate(it) }
         .sortedBy { runCatching { Instant.parse(it.fileCreatedAt) }.getOrDefault(Instant.MAX) }
 }
 
@@ -154,24 +176,44 @@ internal class RecordingStorageManager(
     },
     private val beforeGuardedDeleteForTesting: ((JSONObject) -> Unit)? = null,
 ) {
+    /**
+     * 空间充足时只读取磁盘，不触碰备份数据库，也不进入备份串行执行器。
+     * 手机启动录像不应被历史录像的电脑确认或保留期清理排队阻塞。
+     */
+    fun checkWithoutReclaimIfSufficient(): RecordingStorageCheckResult? {
+        val policy = BackupStoragePolicyStore.current(context)
+        val available = availableBytes()
+        if (RecordingStoragePolicy.needsReclaim(available, policy)) return null
+        return RecordingStorageCheckResult(
+            values = mapOf(
+                "availableBytes" to available,
+                "availableBytesBefore" to available,
+                "freedBytes" to 0L,
+                "deletedCount" to 0,
+                "warning" to RecordingStoragePolicy.needsWarning(available, policy),
+                "insufficient" to false,
+            ),
+            jobsChanged = false,
+        )
+    }
+
     fun checkAndReclaim(): RecordingStorageCheckResult {
+        val policy = BackupStoragePolicyStore.current(context)
         val before = availableBytes()
         var current = before
         var deletedCount = 0
         var freedBytes = 0L
         var jobsChanged = false
-        if (RecordingStoragePolicy.needsReclaim(current)) {
+        if (RecordingStoragePolicy.needsReclaim(current, policy)) {
             var afterCreatedAtKey: String? = null
             var afterId: String? = null
             var page: LanBackupStorageJobPage
             do {
                 page = store.storageRecoveryJobsPage(afterCreatedAtKey, afterId)
                 for (job in page.jobs) {
-                    if (current >= RecordingStoragePolicy.TARGET_BYTES) break
+                    if (current >= policy.targetBytes) break
                     val expected = recordingStorageCandidate(job)
-                    if (!RecordingStoragePolicy.isVerifiedCandidate(expected)) {
-                        continue
-                    }
+                    if (!RecordingStoragePolicy.isVerifiedCandidate(expected)) continue
                     beforeGuardedDeleteForTesting?.invoke(JSONObject(job.toString()))
                     val outcome = store.reclaimVerifiedRecording(expected)
                     when (outcome.result) {
@@ -191,7 +233,50 @@ internal class RecordingStorageManager(
                 afterCreatedAtKey = page.nextCreatedAtKey
                 afterId = page.nextId
             } while (
-                current < RecordingStoragePolicy.TARGET_BYTES && page.jobs.size == 100
+                current < policy.targetBytes && page.jobs.size == 100
+            )
+        }
+        if (policy.deleteUnbackedOnPressure &&
+            RecordingStoragePolicy.needsReclaim(current, policy)
+        ) {
+            var fallbackCreatedAtKey: String? = null
+            var fallbackId: String? = null
+            var fallbackPage: LanBackupStorageJobPage
+            do {
+                fallbackPage = store.storageFallbackJobsPage(
+                    fallbackCreatedAtKey,
+                    fallbackId,
+                )
+                for (job in fallbackPage.jobs) {
+                    if (current >= policy.targetBytes) break
+                    val expected = recordingStorageCandidate(job)
+                    if (!RecordingStoragePolicy.canReclaimWithoutProof(expected)) continue
+                    val outcome = store.reclaimUnbackedRecording(
+                        expected,
+                        reason = if (expected.backupCompletedAt != null) {
+                            "空间不足删除未确认备份"
+                        } else {
+                            "空间不足删除未备份录像"
+                        },
+                    )
+                    when (outcome.result) {
+                        RecordingStorageReclaimResult.deleted -> {
+                            deletedCount++
+                            freedBytes += expected.totalBytes
+                        }
+                        RecordingStorageReclaimResult.missing,
+                        RecordingStorageReclaimResult.stale,
+                        RecordingStorageReclaimResult.failed,
+                        RecordingStorageReclaimResult.rejected,
+                        -> Unit
+                    }
+                    jobsChanged = jobsChanged || outcome.jobChanged
+                    current = availableBytes()
+                }
+                fallbackCreatedAtKey = fallbackPage.nextCreatedAtKey
+                fallbackId = fallbackPage.nextId
+            } while (
+                current < policy.targetBytes && fallbackPage.jobs.size == 100
             )
         }
         return RecordingStorageCheckResult(
@@ -200,10 +285,11 @@ internal class RecordingStorageManager(
                 "availableBytesBefore" to before,
                 "freedBytes" to freedBytes,
                 "deletedCount" to deletedCount,
-                "warning" to RecordingStoragePolicy.needsWarning(current),
-                "insufficient" to RecordingStoragePolicy.needsReclaim(current),
+                "warning" to RecordingStoragePolicy.needsWarning(current, policy),
+                "insufficient" to RecordingStoragePolicy.needsReclaim(current, policy),
             ),
             jobsChanged = jobsChanged,
         )
     }
+
 }

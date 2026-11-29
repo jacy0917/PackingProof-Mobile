@@ -26,7 +26,7 @@ PackingProof-Mobile is a Flutter app for continuous package-recording and shippi
 - Recording records, tracking numbers, and video files are strictly one-to-one: one tracking number maps to one independent video file and one recording record. Do not describe, create, or preserve a master-video/sub-video, shared-file, or one-file-to-multiple-records model in product behavior, protocol documentation, developer documentation, or tests.
 - Keep LAN backup and remote-recording cleanup semantics distinct from deleting local source recordings.
 - Keep the LAN backup device ID derived anonymously from Android ID so the same formally signed app can identify the physical phone again after uninstall/reinstall. Do not expose the raw Android ID.
-- Keep at least 2 GB free for recording. Storage-pressure cleanup may remove only computer-verified backups, must reuse guarded file deletion, and must never remove unbacked recordings. Storage notices remain silent and modal reminders are deferred until work ends, at most twice per local day.
+- Keep at least 1 GB free for recording. Storage-pressure cleanup must reuse guarded file deletion. The default 「优先继续录制」 strategy may delete the oldest unbacked recordings so recording can continue; the 「优先保留录像」 strategy may remove only computer-verified backups and must never remove unbacked recordings. Both strategies must record a cleanup reason for every deletion. Storage notices remain silent and modal reminders are deferred until work ends, at most twice per local day.
 - 用户可见文案整段结尾不使用句号（。）；多句提示内部可保留句号分隔。
 
 ## 平台能力与实现纪律
@@ -38,6 +38,7 @@ PackingProof-Mobile is a Flutter app for continuous package-recording and shippi
 ## 必读专项文档
 
 - 日常命令、保留数据的 Android 安装、Mac/Windows 对等 SSH 验证或跨机同步：必须阅读 `docs/cross-machine-development.md`
+- 新增或移动代码、判断该放现有文件还是新建文件：必须阅读 `docs/code-architecture.md`
 - 修改 iOS、Xcode、CocoaPods、Flutter iOS 插件或 IPA 构建：必须阅读 `docs/ios-development.md`
 - 修改局域网发现、配对、鉴权、上传、回执、远程播放或清理：必须阅读 `docs/mobile-backup-v2.md`
 - 构建本地 Release 测试 APK、准备版本、签名、打 tag 或发布：必须阅读 `docs/android-release.md` 和 `RELEASE_NOTES_TEMPLATE.md`
@@ -63,3 +64,9 @@ PackingProof-Mobile is a Flutter app for continuous package-recording and shippi
 
 - 分支和 Mac/Windows 双机同步优先使用 rebase，保持线性历史，不 squash 原有提交；具体流程见 `docs/cross-machine-development.md`。
 - 不主动创建 merge 提交；只有共享分支、发布/长期分支、明确要求保留整合入口或平台强制要求时才允许 merge。
+
+## 双机与运行环境
+
+- 不假设 AI 固定在哪一台机器上。两台机器对等，按工具链分工：Mac 提供 iOS/Xcode/TestFlight，Windows 提供 Android/Gradle/APK 构建与 Release 创建。
+- 当前环境缺哪一半工具链，就按本机私有笔记通过局域网 SSH 到另一台补齐，并读回完整输出与退出码；需要的那半没跑过，就不能算验证通过，也不能因为本机不是某一台就跳过。
+- 发布、双机同步与跨平台验证细节见 `docs/cross-machine-development.md`、`docs/android-release.md`、`docs/ios-development.md`。

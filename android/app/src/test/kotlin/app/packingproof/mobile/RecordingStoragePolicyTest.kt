@@ -6,12 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecordingStoragePolicyTest {
+    private val policy = BackupStoragePolicy.FALLBACK
+
     @Test
     fun fixedWatermarksAreAppliedAtExactBoundaries() {
-        assertTrue(RecordingStoragePolicy.needsWarning(RecordingStoragePolicy.WARNING_BYTES - 1))
-        assertFalse(RecordingStoragePolicy.needsWarning(RecordingStoragePolicy.WARNING_BYTES))
-        assertTrue(RecordingStoragePolicy.needsReclaim(RecordingStoragePolicy.MINIMUM_BYTES - 1))
-        assertFalse(RecordingStoragePolicy.needsReclaim(RecordingStoragePolicy.MINIMUM_BYTES))
+        assertTrue(RecordingStoragePolicy.needsWarning(policy.warningBytes - 1, policy))
+        assertFalse(RecordingStoragePolicy.needsWarning(policy.warningBytes, policy))
+        assertTrue(RecordingStoragePolicy.needsReclaim(policy.minimumBytes - 1, policy))
+        assertFalse(RecordingStoragePolicy.needsReclaim(policy.minimumBytes, policy))
     }
 
     @Test
@@ -75,7 +77,7 @@ class RecordingStoragePolicyTest {
         sessionIds = listOf("session-$id"),
         totalBytes = 1024L,
         lastModified = 1L,
-        lastAttestedAt = java.time.Instant.now().toString(),
+        lastAttestedAt = "2020-01-01T00:00:00Z",
         localDeletedAt = null,
     )
 }

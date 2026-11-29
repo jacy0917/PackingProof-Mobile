@@ -75,6 +75,7 @@ class CameraInitializeRequest {
   String recordingSpec;
   String capabilityMode;
   String recordingOrientation;
+  bool watermarkEnabled;
 }
 
 class CameraInitializationDto {
@@ -256,6 +257,12 @@ abstract class SystemMediaPresenterHostApi {
   VideoDecodeSupportDto? getVideoDecodeSupport();
   @async
   void openWithSystemPlayer(String path);
+  @async
+  bool supportsGalleryAutoBackup();
+  @async
+  bool requestGalleryWritePermission();
+  @async
+  void saveVideoToGallery(String path);
 }
 
 @HostApi()
@@ -381,7 +388,7 @@ abstract class BackupNativeHostApi {
   void enqueueJobs(List<Map<String?, Object?>> requests);
   @async
   @TaskQueue(type: TaskQueueType.serialBackgroundThread)
-  void requeueJob(String jobId);
+  void requeueJob(String jobId, bool manual);
   @async
   @TaskQueue(type: TaskQueueType.serialBackgroundThread)
   void cancelJob(String jobId);

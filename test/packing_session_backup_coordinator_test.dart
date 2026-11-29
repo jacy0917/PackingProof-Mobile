@@ -1,3 +1,4 @@
+import 'package:packing_proof_mobile/models/recording_operation_mode.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -10,6 +11,7 @@ import 'package:packing_proof_mobile/models/lan_backup.dart';
 import 'package:packing_proof_mobile/models/recording_session.dart';
 import 'package:packing_proof_mobile/models/recording_video_codec.dart';
 import 'package:packing_proof_mobile/models/speech_prompt.dart';
+import 'package:packing_proof_mobile/platform/contracts/media_platform.dart';
 import 'package:packing_proof_mobile/platform/platform_capabilities.dart';
 import 'package:packing_proof_mobile/services/diagnostics_log_service.dart';
 import 'package:packing_proof_mobile/services/lan_backup_service.dart';
@@ -20,8 +22,69 @@ import 'package:packing_proof_mobile/services/video_watermark_service.dart';
 
 import 'test_repository.dart';
 
+/// Windows CI 上后台巡检可能还占着仓库文件，删临时目录会偶发失败（errno 32）；
+/// 与仓库既有做法一致，清理失败不阻塞用例。
+Future<void> deleteTemporaryRoot(Directory root) async {
+  try {
+    if (await root.exists()) await root.delete(recursive: true);
+  } on FileSystemException {
+    // 临时目录清理失败不阻塞测试。
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('自动相册备份需先授权且同一录像只保存一次', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-gallery-backup-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final _RecordingSystemMediaPresenter presenter =
+        _RecordingSystemMediaPresenter();
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: _RecordingLanBackupSink(),
+      systemMediaPresenter: presenter,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{}),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+
+    await controller.initialize();
+    expect(controller.galleryAutoBackupSupported, isTrue);
+    expect(controller.galleryAutoBackupEnabled, isFalse);
+
+    presenter.permissionGranted = false;
+    expect(await controller.setGalleryAutoBackupEnabled(true), isFalse);
+    expect(controller.galleryAutoBackupEnabled, isFalse);
+
+    presenter.permissionGranted = true;
+    expect(await controller.setGalleryAutoBackupEnabled(true), isTrue);
+    expect(controller.galleryAutoBackupEnabled, isTrue);
+
+    final File video = File('${root.path}/gallery.mp4');
+    await video.writeAsBytes(<int>[1, 2, 3]);
+    final DateTime startedAt = DateTime.utc(2026, 10, 21, 9);
+    final RecordingSession session = RecordingSession(
+      id: 'gallery-session',
+      filePath: video.path,
+      startedAt: startedAt,
+      endedAt: startedAt.add(const Duration(seconds: 1)),
+      markers: const <Never>[],
+    );
+    await controller.enqueueGalleryBackupForTesting(video.path, session);
+    await controller.enqueueGalleryBackupForTesting(video.path, session);
+
+    expect(presenter.savedPaths, <String>[video.path]);
+    expect((await repository.loadSettings()).galleryAutoBackupEnabled, isTrue);
+  });
 
   test('备份公共入口保持手动重启与自动续传语义', () async {
     final Directory root = await Directory.systemTemp.createTemp(
@@ -61,7 +124,7 @@ void main() {
     addTearDown(() async {
       await controller.shutdown();
       controller.dispose();
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
 
     await controller.initialize();
@@ -82,6 +145,601 @@ void main() {
       backup.backupCalls.map((call) => call.sessionIds.toSet()),
       everyElement(<String>{'backup-one', 'backup-two'}),
     );
+  });
+
+  test('电脑连上后自动重排可恢复的暂停上传任务', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-backup-auto-retry-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/retry.mp4');
+    await video.writeAsBytes(<int>[1]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'retry',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = LanBackupJob(
+        id: 'job-offline',
+        filePath: video.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 1,
+        failureKind: LanBackupFailureKind.offlineOrTimeout,
+      )
+      // 旧版本「仅登记也写 paused」留下的任务没有失败原因，同样要恢复。
+      ..jobsByPath['${video.path}.legacy'] = LanBackupJob(
+        id: 'job-legacy-paused',
+        filePath: '${video.path}.legacy',
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 1,
+      );
+    await File('${video.path}.legacy').writeAsBytes(<int>[1]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'retry-legacy',
+        filePath: '${video.path}.legacy',
+        startedAt: startedAt.add(const Duration(seconds: 2)),
+        endedAt: startedAt.add(const Duration(seconds: 3)),
+        markers: const <Never>[],
+      ),
+    );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.waitForAutomaticBackupBootstrapForTesting();
+      await controller.waitForAutoRetrySweepForTesting();
+      await controller.shutdown();
+      controller.dispose();
+      try {
+        await deleteTemporaryRoot(root);
+      } on FileSystemException {
+        // 临时目录清理失败不阻塞测试。
+      }
+    });
+    await controller.initialize();
+
+    // 没开自动备份时不重排。
+    backup.emitSnapshot(
+      autoEnabled: false,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    await _waitForAutoRetrySweep();
+    expect(backup.retriedJobIds, isEmpty);
+
+    // 打开自动备份但电脑离线时也不重排。
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.offline,
+    );
+    await _waitForAutoRetrySweep();
+    expect(backup.retriedJobIds, isEmpty);
+
+    // 电脑连上后，暂时性失败的任务重新排队。
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    for (
+      int attempt = 0;
+      attempt < 100 && backup.retriedJobIds.isEmpty;
+      attempt++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(backup.retriedJobIds.toSet(), <String>{
+      'job-offline',
+      'job-legacy-paused',
+    });
+  });
+
+  test('工作期间自动重排暂停任务，本地已删除录像不再挡住整库扫描', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-backup-auto-retry-working-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File removed = File('${root.path}/recordings/removed.mp4');
+    final File pending = File('${root.path}/recordings/pending.mp4');
+    await removed.writeAsBytes(<int>[1]);
+    await pending.writeAsBytes(<int>[2]);
+    await repository.addSessions(<RecordingSession>[
+      RecordingSession(
+        id: 'removed',
+        filePath: removed.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+      RecordingSession(
+        id: 'pending',
+        filePath: pending.path,
+        startedAt: startedAt.add(const Duration(seconds: 2)),
+        endedAt: startedAt.add(const Duration(seconds: 3)),
+        markers: const <Never>[],
+      ),
+    ]);
+    // 保留策略清理删除本地录像后记录仍在库里，路径解析对这条记录已经失败。
+    await removed.delete();
+    await repository.recordAutomaticCleanup(
+      eventId: 'cleanup-removed',
+      filePath: removed.path,
+      fileSizeBytes: 1,
+      deletedAt: DateTime.utc(2026, 8, 24, 12),
+      reason: '已备份录像保留策略清理',
+    );
+    // 工作期间控制器会暂停旧共享录像迁移，整库扫描不能因此整体失败。
+    await repository.pauseSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[pending.path] = LanBackupJob(
+        id: 'job-legacy-paused',
+        filePath: pending.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 1,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    for (
+      int attempt = 0;
+      attempt < 100 && backup.retriedJobIds.isEmpty;
+      attempt++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+
+    expect(backup.retriedJobIds, <String>['job-legacy-paused']);
+  });
+
+  test('节流窗口内的备份变化不会丢掉自动重排', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-backup-auto-retry-throttle-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/throttle.mp4');
+    await video.writeAsBytes(<int>[1]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'throttle',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = LanBackupJob(
+        id: 'job-throttled',
+        filePath: video.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 1,
+        failureKind: LanBackupFailureKind.offlineOrTimeout,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    controller.autoRetrySweepIntervalForTesting = const Duration(
+      milliseconds: 200,
+    );
+    await controller.initialize();
+
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    await controller.waitForAutoRetrySweepForTesting();
+    expect(backup.retriedJobIds, <String>['job-throttled']);
+
+    // 节流窗口内只来一次快照变化：这一轮必须补扫，而不是等到下一次备份事件。
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    for (
+      int attempt = 0;
+      attempt < 100 && backup.retriedJobIds.length < 2;
+      attempt++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+
+    expect(backup.retriedJobIds, <String>['job-throttled', 'job-throttled']);
+  });
+
+  test('整文件重传类失败每个任务每周期最多自动重排三次', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-backup-limited-retry-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/verify.mp4');
+    await video.writeAsBytes(<int>[1]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'verify',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    LanBackupJob job(LanBackupJobState state, LanBackupFailureKind? kind) =>
+        LanBackupJob(
+          id: 'job-verify',
+          filePath: video.path,
+          state: state,
+          uploadedBytes: 0,
+          totalBytes: 1,
+          failureKind: kind,
+        );
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = job(
+        LanBackupJobState.failed,
+        LanBackupFailureKind.verificationFailed,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+
+    // 校验失败每次都会整文件重传，所以只自动重排到上限就停手。
+    for (int round = 0; round < 5; round++) {
+      await controller.runAutoRetrySweepForTesting();
+    }
+    expect(backup.retriedJobIds, hasLength(lanBackupAutoRetryAttemptLimit));
+
+    // 任务重新有进展（开始上传）后，下一次排队重新给足重试预算。
+    backup.jobsByPath[video.path] = job(LanBackupJobState.uploading, null);
+    await controller.runAutoRetrySweepForTesting();
+    backup.jobsByPath[video.path] = job(
+      LanBackupJobState.failed,
+      LanBackupFailureKind.verificationFailed,
+    );
+    await controller.runAutoRetrySweepForTesting();
+    expect(backup.retriedJobIds, hasLength(lanBackupAutoRetryAttemptLimit + 1));
+  });
+
+  test('手动上传按任务现状排队并如实返回结果', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-manual-upload-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/manual-upload.mp4');
+    await video.writeAsBytes(<int>[1, 2, 3]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'manual-upload',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink();
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+    final RecordingSession session = (await repository.findActiveSessionsByIds(
+      <String>{'manual-upload'},
+    )).single;
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    backup.retryConnectionResult = true;
+
+    // 还没有任务：登记即开始上传（自动备份开着），不必再插一次队列。
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.uploading,
+    );
+    expect(backup.enqueuedPaths, <String>[video.path]);
+    expect(backup.manualRetriedJobIds, isEmpty);
+
+    // 暂停任务：手动上传重新排队，不受暂停状态影响，也不重复登记。
+    backup.jobsByPath[video.path] = LanBackupJob(
+      id: 'job-manual',
+      filePath: video.path,
+      state: LanBackupJobState.paused,
+      uploadedBytes: 0,
+      totalBytes: 3,
+      failureKind: LanBackupFailureKind.verificationFailed,
+    );
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.uploading,
+    );
+    expect(backup.manualRetriedJobIds, <String>['job-manual']);
+
+    // 已经在传：不再重复排队。
+    backup.jobsByPath[video.path] = LanBackupJob(
+      id: 'job-manual',
+      filePath: video.path,
+      state: LanBackupJobState.uploading,
+      uploadedBytes: 1,
+      totalBytes: 3,
+    );
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.alreadyUploading,
+    );
+    expect(backup.manualRetriedJobIds, <String>['job-manual']);
+
+    // 原片已被清理：如实说无法上传。
+    backup.jobsByPath[video.path] = LanBackupJob(
+      id: 'job-manual',
+      filePath: video.path,
+      state: LanBackupJobState.paused,
+      uploadedBytes: 0,
+      totalBytes: 3,
+      localDeletedAt: DateTime.utc(2026, 8, 24),
+    );
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.sourceUnavailable,
+    );
+
+    // 原片被替换（大小与任务记录不符）：同样不能报成已开始上传。
+    backup.jobsByPath[video.path] = LanBackupJob(
+      id: 'job-manual',
+      filePath: video.path,
+      state: LanBackupJobState.paused,
+      uploadedBytes: 0,
+      totalBytes: 1024,
+    );
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.sourceUnavailable,
+    );
+  });
+
+  test('主机不在线时手动上传不排队，直接提示先连主机', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-manual-upload-offline-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/offline-upload.mp4');
+    await video.writeAsBytes(<int>[1, 2, 3]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'offline-upload',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = LanBackupJob(
+        id: 'job-offline',
+        filePath: video.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 3,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+    final RecordingSession session = (await repository.findActiveSessionsByIds(
+      <String>{'offline-upload'},
+    )).single;
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.offline,
+    );
+    backup.retryConnectionResult = false;
+
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.hostOffline,
+    );
+    expect(backup.retriedJobIds, isEmpty);
+    expect(backup.enqueuedPaths, isEmpty);
+  });
+
+  test('自动备份暂停时手动上传仍然直接传到电脑', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-manual-upload-paused-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/paused-upload.mp4');
+    await video.writeAsBytes(<int>[1, 2, 3]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'paused-upload',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = LanBackupJob(
+        id: 'job-paused',
+        filePath: video.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 3,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+    final RecordingSession session = (await repository.findActiveSessionsByIds(
+      <String>{'paused-upload'},
+    )).single;
+    backup.emitSnapshot(
+      autoEnabled: false,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+    backup.retryConnectionResult = true;
+
+    expect(
+      await controller.uploadSessionNow(session),
+      LanBackupManualUploadResult.uploading,
+    );
+    expect(backup.manualRetriedJobIds, <String>['job-paused']);
+    expect(backup.snapshot.autoEnabled, isFalse);
+  });
+
+  test('凭据失效等需要人工处理的失败不会自动重排', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-backup-auto-retry-skip-',
+    );
+    final SessionRepository repository = testRepository(root);
+    await repository.initialize();
+    final DateTime startedAt = DateTime.utc(2026, 8, 23, 12);
+    final File video = File('${root.path}/manual.mp4');
+    await video.writeAsBytes(<int>[1]);
+    await repository.addSession(
+      RecordingSession(
+        id: 'manual',
+        filePath: video.path,
+        startedAt: startedAt,
+        endedAt: startedAt.add(const Duration(seconds: 1)),
+        markers: const <Never>[],
+      ),
+    );
+    await repository.resumeSharedFileMigration();
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink()
+      ..jobsByPath[video.path] = LanBackupJob(
+        id: 'job-credential',
+        filePath: video.path,
+        state: LanBackupJobState.paused,
+        uploadedBytes: 0,
+        totalBytes: 1,
+        failureKind: LanBackupFailureKind.credentialInvalid,
+      );
+    final PackingSessionController controller = PackingSessionController(
+      repository: repository,
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{
+        PlatformCapability.lanBackup,
+      }),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+    await controller.initialize();
+    backup.emitSnapshot(
+      autoEnabled: true,
+      connectionStatus: LanConnectionStatus.connected,
+    );
+
+    await _waitForAutoRetrySweep();
+
+    expect(backup.retriedJobIds, isEmpty);
   });
 
   test('自动备份触发立即返回且多个触发只由一个 runner 串行处理', () async {
@@ -119,7 +777,7 @@ void main() {
       if (!firstBatchGate.isCompleted) firstBatchGate.complete();
       await controller.shutdown();
       controller.dispose();
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
 
     await controller
@@ -171,7 +829,7 @@ void main() {
       if (!firstBatchGate.isCompleted) firstBatchGate.complete();
       await controller.shutdown();
       controller.dispose();
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
 
     await controller.setLanBackupAutoEnabled(true);
@@ -190,7 +848,7 @@ void main() {
       'packing-proof-backup-cursor-interrupted-',
     );
     addTearDown(() async {
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
     final SessionRepository firstRepository = SessionRepository(
       rootDirectory: root,
@@ -262,7 +920,7 @@ void main() {
       'packing-proof-cleanup-cursor-interrupted-',
     );
     addTearDown(() async {
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
     final String filePath = '${root.path}/cleaned.mp4';
     final SessionRepository firstRepository = SessionRepository(
@@ -357,7 +1015,7 @@ void main() {
       'packing-proof-cleanup-page-',
     );
     addTearDown(() async {
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
     final _InterruptingCleanupRepository repository =
         _InterruptingCleanupRepository(
@@ -408,7 +1066,7 @@ void main() {
         'packing-proof-backup-scale-',
       );
       addTearDown(() async {
-        if (await root.exists()) await root.delete(recursive: true);
+        await deleteTemporaryRoot(root);
       });
       final _PagedBackupRepository repository = _PagedBackupRepository(
         rootDirectory: root,
@@ -447,7 +1105,7 @@ void main() {
       'packing-proof-backup-scale-resume-',
     );
     addTearDown(() async {
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
     final _PagedBackupRepository repository = _PagedBackupRepository(
       rootDirectory: root,
@@ -507,7 +1165,7 @@ void main() {
     addTearDown(() async {
       await controller.shutdown();
       controller.dispose();
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
 
     await controller.watermarkAndBackupForTesting(source.path, session);
@@ -539,7 +1197,7 @@ void main() {
     addTearDown(() async {
       await controller.shutdown();
       controller.dispose();
-      if (await root.exists()) await root.delete(recursive: true);
+      await deleteTemporaryRoot(root);
     });
     int notifications = 0;
     controller.addListener(() => notifications++);
@@ -560,6 +1218,74 @@ void main() {
 
     expect(notifications, 1);
   });
+
+  test('优先保留录像下空间不足会置起改策略横幅提示', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'packing-proof-storage-policy-hint-',
+    );
+    final _RecordingLanBackupSink backup = _RecordingLanBackupSink();
+    final PackingSessionController controller = PackingSessionController(
+      repository: testRepository(root),
+      speechService: _NoopSpeechSink(),
+      lanBackupService: backup,
+      capabilities: const PlatformCapabilities(<PlatformCapability>{}),
+      runtimeLog: DiagnosticsLogService(rootProvider: () async => root),
+    );
+    addTearDown(() async {
+      await controller.shutdown();
+      controller.dispose();
+      await deleteTemporaryRoot(root);
+    });
+
+    await controller.setBackupRetention(
+      unbacked: UnbackedRetentionPolicy.days30,
+      backed: BackedRetentionPolicy.days7,
+      returnUnbacked: UnbackedRetentionPolicy.days3,
+      returnBacked: BackedRetentionPolicy.days1,
+      storagePressurePolicy: StoragePressurePolicy.preserveFootage,
+    );
+    backup.storageResult = const StorageSpaceResult(
+      availableBytes: 900 * 1024 * 1024,
+      availableBytesBefore: 900 * 1024 * 1024,
+      freedBytes: 0,
+      deletedCount: 0,
+      warning: true,
+      insufficient: true,
+    );
+
+    await controller.checkStorageWhileWorkingForTesting();
+
+    expect(controller.storagePolicyHintPending, isTrue);
+    expect(controller.storagePolicyHintRevision, greaterThan(0));
+
+    controller.clearStoragePolicyHint();
+    expect(controller.storagePolicyHintPending, isFalse);
+  });
+}
+
+class _RecordingSystemMediaPresenter implements SystemMediaPresenter {
+  bool permissionGranted = true;
+  final List<String> savedPaths = <String>[];
+
+  @override
+  Future<String?> getVideoTrackMime(String path) async => null;
+
+  @override
+  Future<SystemVideoDecodeSupport?> getVideoDecodeSupport() async => null;
+
+  @override
+  Future<void> openWithSystemPlayer(String path) async {}
+
+  @override
+  Future<bool> supportsGalleryAutoBackup() async => true;
+
+  @override
+  Future<bool> requestGalleryWritePermission() async => permissionGranted;
+
+  @override
+  Future<void> saveVideoToGallery(String path) async {
+    savedPaths.add(path);
+  }
 }
 
 Future<void> _verifyCleanupReplayAroundRepositoryFailure() async {
@@ -567,7 +1293,7 @@ Future<void> _verifyCleanupReplayAroundRepositoryFailure() async {
     'packing-proof-cleanup-replay-',
   );
   addTearDown(() async {
-    if (await root.exists()) await root.delete(recursive: true);
+    await deleteTemporaryRoot(root);
   });
   final String filePath = '${root.path}/cleaned.mp4';
   final DateTime deletedAt = DateTime.utc(2026, 8, 23, 13);
@@ -696,6 +1422,8 @@ class _PagedBackupRepository extends SessionRepository {
     required BackupRegistrationCursor? after,
     required BackupRegistrationCursor highWatermark,
     int pageSize = 100,
+    bool materializeSessionFiles = true,
+    bool skipUnavailableSessions = false,
   }) async {
     final int first = (after?.updatedAt ?? 0) + 1;
     if (first > highWatermark.updatedAt) return null;
@@ -732,6 +1460,13 @@ class _PagedBackupRepository extends SessionRepository {
   }
 }
 
+/// 给自动重排扫描留出调度时间；扫描本身是后台任务，无法直接 await。
+Future<void> _waitForAutoRetrySweep() async {
+  for (int attempt = 0; attempt < 20; attempt++) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
   LanBackupSnapshot _snapshot = const LanBackupSnapshot(autoEnabled: false);
   final List<_BackupCall> backupCalls = <_BackupCall>[];
@@ -740,6 +1475,9 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
       <List<RecordingSession>>[];
   final List<LanBackupCleanupPage> cleanupPages = <LanBackupCleanupPage>[];
   final List<int> acknowledgedCleanupRevisions = <int>[];
+  final Map<String, LanBackupJob> jobsByPath = <String, LanBackupJob>{};
+  final List<String> retriedJobIds = <String>[];
+  final List<String> manualRetriedJobIds = <String>[];
   bool failNextCleanupAcknowledgement = false;
   int initializeCalls = 0;
   bool retryConnectionResult = false;
@@ -764,6 +1502,12 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
     required bool autoEnabled,
     required UnbackedRetentionPolicy unbackedRetention,
     required BackedRetentionPolicy backedRetention,
+    UnbackedRetentionPolicy returnUnbackedRetention =
+        UnbackedRetentionPolicy.days3,
+    BackedRetentionPolicy returnBackedRetention =
+        BackedRetentionPolicy.immediately,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   }) async {
     initializeCalls++;
     _snapshot = _snapshot.copyWith(autoEnabled: autoEnabled);
@@ -807,6 +1551,10 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
   Future<void> setRetentionPolicies({
     required UnbackedRetentionPolicy unbacked,
     required BackedRetentionPolicy backed,
+    UnbackedRetentionPolicy returnUnbacked = UnbackedRetentionPolicy.days3,
+    BackedRetentionPolicy returnBacked = BackedRetentionPolicy.immediately,
+    StoragePressurePolicy storagePressurePolicy =
+        StoragePressurePolicy.defaultValue,
   }) async {}
 
   @override
@@ -843,18 +1591,41 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
   Future<void> disconnect() async {}
 
   @override
-  Future<void> retry(String jobId) async {}
+  Future<void> retry(String jobId, {bool manual = false}) async {
+    retriedJobIds.add(jobId);
+    if (manual) {
+      manualRetriedJobIds.add(jobId);
+    }
+  }
 
   @override
   Future<void> cancel(String jobId) async {}
 
   @override
-  Future<LanBackupJobsByPaths> jobsForPaths(Iterable<String> paths) async =>
-      LanBackupJobsByPaths(
-        revision: _snapshot.summary.revision,
-        jobs: const <LanBackupJob>[],
-        missingPaths: paths.toSet(),
-      );
+  Future<LanBackupJobsByPaths> jobsForPaths(Iterable<String> paths) async {
+    final List<LanBackupJob> jobs = paths
+        .map((String path) => jobsByPath[path])
+        .whereType<LanBackupJob>()
+        .toList(growable: false);
+    return LanBackupJobsByPaths(
+      revision: _snapshot.summary.revision,
+      jobs: jobs,
+      missingPaths: paths.toSet()
+        ..removeAll(jobs.map((LanBackupJob job) => job.filePath)),
+    );
+  }
+
+  /// 模拟原生快照变化（连接状态、自动备份开关）。
+  void emitSnapshot({
+    bool? autoEnabled,
+    LanConnectionStatus? connectionStatus,
+  }) {
+    _snapshot = _snapshot.copyWith(
+      autoEnabled: autoEnabled,
+      connectionStatus: connectionStatus,
+    );
+    notifyListeners();
+  }
 
   @override
   Future<LanBackupCleanupPage> cleanupEvents({
@@ -892,6 +1663,7 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
     required int page,
     required int pageSize,
     String keyword = '',
+    RecordingOperationMode? operationMode,
   }) async => const RemoteRecordingPage.empty();
 
   @override
@@ -901,6 +1673,9 @@ class _RecordingLanBackupSink extends ChangeNotifier implements LanBackupSink {
 
   @override
   Future<Uri?> resolveRemoteUri(Uri remoteUri) async => null;
+
+  @override
+  bool get lastRemoteResolveNeedsRepair => false;
 
   @override
   Map<String, String> get playbackHeaders => const <String, String>{};

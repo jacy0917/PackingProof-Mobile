@@ -431,6 +431,8 @@ enum IosBackupUploadFailureHandlingResult: Equatable {
   case persisted
   case staleGeneration
   case persistenceFailed
+  /// 切后台时主动取消传输：这不是备份失败，任务保持可续传状态。
+  case backgroundInterrupted
 }
 
 private actor IosBackupUploadStartGate {
@@ -485,6 +487,27 @@ private actor IosBackupMaintenanceGate {
   }
 }
 
+/// 录像存储与电脑确认策略。
+///
+/// 数值由 Dart 端 `lib/models/backup_storage_policy.dart` 在启动时下发，这里只负责
+/// 保存与读取。[fallback] 仅在下发前使用，必须与 Dart 端保持一致，由
+/// `test/backup_storage_policy_contract_test.dart` 守门。
+struct BackupStoragePolicy: Equatable {
+  let minimumBytes: Int64
+  let warningBytes: Int64
+  let targetBytes: Int64
+  /// 「优先继续录制」时允许删除未备份录像；这也是默认策略。
+  let deleteUnbackedOnPressure: Bool
+
+  /// 仅用于下发前，必须与 Dart 端 BackupStoragePolicy 的数值一致。
+  static let fallback = BackupStoragePolicy(
+    minimumBytes: 1 * 1024 * 1024 * 1024,
+    warningBytes: 4 * 1024 * 1024 * 1024,
+    targetBytes: 4 * 1024 * 1024 * 1024,
+    deleteUnbackedOnPressure: true
+  )
+}
+
 final class IosBackupHostApi: BackupNativeHostApi {
   private struct ActiveUpload {
     let identity: IosBackupUploadIdentity
@@ -497,8 +520,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
   private let eventApi: BackupNativeEventApiProtocol
   private let recordingsRoot: URL?
   private let availableStorageBytesOverride: (() -> Int64)?
-  private let storageAttestationOverride:
-    (([String: Any], String, Int64) async -> String?)?
   private let uploadFailureUpdateOverride: ((String, String) throws -> Bool)?
   private let uploadPersistenceFailureReporter: ((String, String, Error) -> Void)?
   private let uploadOperationOverride:
@@ -526,6 +547,8 @@ final class IosBackupHostApi: BackupNativeHostApi {
   private var activeUploads: [String: ActiveUpload] = [:]
   private var uploadDispatcherTask: Task<Void, Never>?
   private var uploadDispatchRequested = false
+  /// 操作员手动上传的任务：即使自动备份被暂停，也要把这一条传到电脑。
+  private var manualUploadJobId: String?
   private let hostLifecycleLock = NSLock()
   private var hostForeground: Bool
   private let beforeUploadDispatcherFinalizationForTesting: (() -> Void)?
@@ -544,6 +567,7 @@ final class IosBackupHostApi: BackupNativeHostApi {
   private let emitLock = NSLock()
   private var summaryEventInFlight = false
   private var summaryEventPending = false
+  private var terminated = false
   private var summaryProgressWorkItem: DispatchWorkItem?
   private var lastSummaryEventRequestedAt = Date.distantPast
   private let summaryQueue = DispatchQueue(
@@ -557,12 +581,11 @@ final class IosBackupHostApi: BackupNativeHostApi {
     deviceName: "ios_backup_device_name",
     connection: "ios_backup_connection",
     jobs: "ios_backup_jobs",
-    retention: "ios_backup_retention"
+    retention: "ios_backup_retention",
+    storagePolicy: "ios_backup_storage_policy"
   )
 
   private static let verificationVersion = 3
-  private static let retentionConfirmationGrace: TimeInterval = 24 * 60 * 60
-  private static let storageAttestationFreshness: TimeInterval = 5 * 60
   private static let cleanupThrottle: TimeInterval = 60
   private static let cleanupRetryDelaysNanoseconds: [UInt64] = [
     1, 2, 4, 8, 16,
@@ -571,14 +594,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
   private static let cleanupSliceIntervalNanoseconds: UInt64 = 100_000_000
   private static let summaryProgressThrottle: TimeInterval = 1
   private static let isoFormatter = ISO8601DateFormatter()
-
-  private enum AttestationResult {
-    case confirmed(receiptSignature: String)
-    case missing
-    case unauthorized
-    case notReady
-    case unreachable
-  }
 
   private enum AtomicCleanupResult {
     case deleted(bytes: Int64)
@@ -601,8 +616,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
     jobStore: Result<IosBackupJobStore, Error>? = nil,
     recordingsRoot: URL? = nil,
     availableStorageBytesOverride: (() -> Int64)? = nil,
-    storageAttestationOverride:
-      (([String: Any], String, Int64) async -> String?)? = nil,
     uploadFailureUpdateOverride: ((String, String) throws -> Bool)? = nil,
     uploadPersistenceFailureReporter:
       ((String, String, Error) -> Void)? = nil,
@@ -634,7 +647,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
     self.jobStore = jobStore ?? Result { try IosBackupJobStore() }
     self.recordingsRoot = recordingsRoot
     self.availableStorageBytesOverride = availableStorageBytesOverride
-    self.storageAttestationOverride = storageAttestationOverride
     self.uploadFailureUpdateOverride = uploadFailureUpdateOverride
     self.uploadPersistenceFailureReporter = uploadPersistenceFailureReporter
     self.uploadOperationOverride = uploadOperationOverride
@@ -700,6 +712,7 @@ final class IosBackupHostApi: BackupNativeHostApi {
         returnUnbacked: (request["returnUnbackedRetentionDays"] as? Int) ?? 3,
         returnBacked: (request["returnBackedRetentionDays"] as? Int) ?? 1
       )
+      saveStoragePolicy(request)
       triggerCleanup()
       try applyAutoEnabled(request["autoEnabled"] as? Bool ?? false)
       completion(.success(try currentSummary()))
@@ -976,6 +989,7 @@ final class IosBackupHostApi: BackupNativeHostApi {
 
   func requeueJob(
     jobId: String,
+    manual: Bool,
     completion: @escaping (Result<Void, Error>) -> Void
   ) {
     do {
@@ -985,6 +999,9 @@ final class IosBackupHostApi: BackupNativeHostApi {
         job.removeValue(forKey: "errorMessage")
         job.removeValue(forKey: "failureKind")
       })
+      if manual {
+        markManualUpload(jobId)
+      }
       cancelActiveUpload(jobId: jobId)
       if let job = try readJobById(jobId) {
         startUpload(job)
@@ -1051,7 +1068,18 @@ final class IosBackupHostApi: BackupNativeHostApi {
   }
 
   private func performStorageReclaim() async throws -> [String?: Any?] {
-    try await withMaintenanceSlot {
+    // Startup only needs to know whether recording may begin. When capacity is
+    // already sufficient, do not wait behind a retention/backup maintenance
+    // slice: that slice may spend tens of seconds confirming old recordings
+    // with an unreachable computer even though no local space is needed.
+    if storageReclaimOperationOverride == nil {
+      let available = availableStorageBytes()
+      let policy = storagePolicy()
+      if available >= policy.minimumBytes {
+        return storageReclaimResult(available: available, policy: policy)
+      }
+    }
+    return try await withMaintenanceSlot {
       if let storageReclaimOperationOverride {
         return try await storageReclaimOperationOverride()
       }
@@ -1059,20 +1087,30 @@ final class IosBackupHostApi: BackupNativeHostApi {
     }
   }
 
+  private func storageReclaimResult(
+    available: Int64,
+    policy: BackupStoragePolicy
+  ) -> [String?: Any?] {
+    [
+      "availableBytes": available,
+      "availableBytesBefore": available,
+      "freedBytes": Int64(0),
+      "deletedCount": 0,
+      "warning": available < policy.warningBytes,
+      "insufficient": available < policy.minimumBytes,
+    ]
+  }
+
   private func performStorageReclaimUncoordinated() async throws -> [String?: Any?] {
+    let policy = storagePolicy()
     let recovery = try recoverCleanupIntentsSlice()
     if recovery.processedAny {
       triggerCleanup()
       let available = availableStorageBytes()
-      return [
-        "availableBytes": available, "availableBytesBefore": available,
-        "freedBytes": Int64(0), "deletedCount": 0,
-        "warning": available < 3 * 1024 * 1024 * 1024,
-        "insufficient": available < 2 * 1024 * 1024 * 1024,
-      ]
+      return storageReclaimResult(available: available, policy: policy)
     }
-    let minimumBytes: Int64 = 2 * 1024 * 1024 * 1024
-    let targetBytes: Int64 = 3 * 1024 * 1024 * 1024
+    let minimumBytes = policy.minimumBytes
+    let targetBytes = policy.targetBytes
     let before = availableStorageBytes()
     var current = before
     var deletedCount = 0
@@ -1097,10 +1135,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
             minimumVersion: Self.verificationVersion
           ),
           let expectedSha256 = job["contentSha256"] as? String,
-          let totalBytes = job["totalBytes"] as? Int64,
-          let lastAttested = job["lastAttestedAt"] as? String,
-          let attestedDate = Self.isoFormatter.date(from: lastAttested),
-          Date().timeIntervalSince(attestedDate) <= Self.storageAttestationFreshness,
           let path = job["filePath"] as? String,
           path.hasPrefix(recordingsRoot)
         else {
@@ -1122,25 +1156,8 @@ final class IosBackupHostApi: BackupNativeHostApi {
           }
           continue
         }
-        let attestation = await storageAttestation(
-          job,
-          contentSha256: expectedSha256,
-          totalBytes: totalBytes
-        )
-        guard let receiptSignature = attestation else {
-          let message = "暂时无法向电脑确认备份，已保留本地录像"
-          if job["errorMessage"] as? String != message,
-             let id = job["id"] as? String,
-             let generation = job["generation"] as? String {
-            jobsChanged = try jobStore.get().updateJob(
-              id: id, expectedGeneration: generation
-            ) { $0["errorMessage"] = message } || jobsChanged
-          }
-          continue
-        }
-
         guard
-          var currentJob = try readJobById(job["id"] as? String ?? ""),
+          let currentJob = try readJobById(job["id"] as? String ?? ""),
           (currentJob["generation"] as? String) == (job["generation"] as? String),
           currentJob["state"] as? String == "completed",
           currentJob["localDeletedAt"] as? String == nil,
@@ -1151,17 +1168,7 @@ final class IosBackupHostApi: BackupNativeHostApi {
           currentJob["contentSha256"] as? String == expectedSha256
         else { continue }
 
-        guard let generation = currentJob["generation"] as? String,
-              try jobStore.get().updateJob(
-                id: currentJob["id"] as? String ?? "",
-                expectedGeneration: generation,
-                mutate: { stored in
-                stored["verificationReceipt"] = receiptSignature
-                stored["lastAttestedAt"] = Self.isoFormatter.string(from: Date())
-              }),
-              let refreshed = try readJobById(currentJob["id"] as? String ?? "")
-        else { continue }
-        currentJob = refreshed
+        guard let generation = currentJob["generation"] as? String else { continue }
         switch try performAtomicCleanup(
           job: currentJob, allowedStates: ["completed"],
           reason: "存储空间不足提前清理"
@@ -1199,6 +1206,45 @@ final class IosBackupHostApi: BackupNativeHostApi {
         afterId = page.nextId
       } while current < targetBytes && page.jobs.count == 100
     }
+    if policy.deleteUnbackedOnPressure && current < minimumBytes {
+      // 已确认备份清完仍不足：按最老优先删除还没有电脑确认的录像，让操作员继续录下去。
+      let fallbackRoot = recordingsDirectory().path + "/"
+      var fallbackCreatedAtKey: String?
+      var fallbackId: String?
+      var fallbackPage: (jobs: [[String: Any]], nextCreatedAtKey: String?, nextId: String?)
+      repeat {
+        fallbackPage = try jobStore.get().storageFallbackJobsPage(
+          afterCreatedAtKey: fallbackCreatedAtKey,
+          afterId: fallbackId
+        )
+        for job in fallbackPage.jobs where current < targetBytes {
+          guard let path = job["filePath"] as? String,
+                path.hasPrefix(fallbackRoot),
+                canReclaimWithoutProof(job)
+          else { continue }
+          let reason = job["backupCompletedAt"] == nil
+            ? "空间不足删除未备份录像"
+            : "空间不足删除未确认备份"
+          switch try performAtomicCleanup(
+            job: job,
+            allowedStates: ["completed", "failed", "paused", "pending"],
+            reason: reason
+          ) {
+          case .deleted(let bytes):
+            deletedCount += 1
+            freedBytes += bytes
+            jobsChanged = true
+            current = availableStorageBytes()
+          case .reconciledMissing:
+            jobsChanged = true
+          case .stale, .busy, .failed:
+            continue
+          }
+        }
+        fallbackCreatedAtKey = fallbackPage.nextCreatedAtKey
+        fallbackId = fallbackPage.nextId
+      } while current < targetBytes && fallbackPage.jobs.count == 100
+    }
     if jobsChanged {
       emitSummary()
     }
@@ -1233,20 +1279,19 @@ final class IosBackupHostApi: BackupNativeHostApi {
     return (values?[.systemFreeSize] as? NSNumber)?.int64Value
   }
 
-  private func storageAttestation(
-    _ job: [String: Any],
-    contentSha256: String,
-    totalBytes: Int64
-  ) async -> String? {
-    if let storageAttestationOverride {
-      return await storageAttestationOverride(job, contentSha256, totalBytes)
-    }
-    guard case .confirmed(let receiptSignature) = await attestBackedJob(
-      job,
-      contentSha256: contentSha256,
-      totalBytes: totalBytes
-    ) else { return nil }
-    return receiptSignature
+  /// 「优先继续录制」兜底删除的准入条件：允许没有电脑回执，但只碰已经落盘、不在上传
+  /// 或等待上传中的单会话录像，避免删掉正在写或正在传的文件。
+  private func canReclaimWithoutProof(_ job: [String: Any]) -> Bool {
+    guard let state = job["state"] as? String,
+          ["completed", "failed", "paused", "pending"].contains(state),
+          let path = job["filePath"] as? String,
+          !path.isEmpty,
+          IosBackupCleanupGate.hasSingleSession(job),
+          (job["localDeletedAt"] as? String) == nil,
+          (optionalInt64(job["totalBytes"]) ?? 0) > 0,
+          (optionalInt64(job["lastModified"]) ?? 0) > 0
+    else { return false }
+    return true
   }
 
   /// Recovers at most one bounded page. New cleanup candidates must wait until
@@ -1695,6 +1740,9 @@ final class IosBackupHostApi: BackupNativeHostApi {
     expectedGeneration: String,
     error: Error
   ) -> IosBackupUploadFailureHandlingResult {
+    if Self.isBackgroundUploadCancellation(error, hostForeground: isHostForeground()) {
+      return .backgroundInterrupted
+    }
     let failure = Self.backupFailureInfo(error)
     do {
       let updated: Bool
@@ -1738,6 +1786,20 @@ final class IosBackupHostApi: BackupNativeHostApi {
     }
   }
 
+  /// 应用切到后台时我们会主动取消传输。这类取消不是备份失败：任务要留在可
+  /// 续传状态，回到前台由调度器接着传，否则会被写成一个假失败。
+  static func isBackgroundUploadCancellation(
+    _ error: Error,
+    hostForeground: Bool
+  ) -> Bool {
+    guard !hostForeground else { return false }
+    if error is CancellationError { return true }
+    if let urlError = error as? URLError, urlError.code == .cancelled {
+      return true
+    }
+    return false
+  }
+
   private func emitSummary() {
     summaryQueue.async { [weak self] in
       guard let self else { return }
@@ -1773,6 +1835,10 @@ final class IosBackupHostApi: BackupNativeHostApi {
 
   private func sendSummaryIfPossible() {
     emitLock.lock()
+    if terminated {
+      emitLock.unlock()
+      return
+    }
     if summaryEventInFlight {
       summaryEventPending = true
       emitLock.unlock()
@@ -1838,6 +1904,55 @@ final class IosBackupHostApi: BackupNativeHostApi {
     hostLifecycleLock.lock()
     hostForeground = false
     hostLifecycleLock.unlock()
+    // 后台不再继续跑传输与清理扫描：上传切片每块都要读盘、算 SHA256、写库，
+    // 清理切片还要联网确认远端备份。进后台后继续跑只会把 CPU 顶在 30% 以上，
+    // 被 iOS 按后台 CPU 超限直接杀掉（FRONTBOARD 0xc00010ff）。任务与数据库
+    // 进度都保留成可续传状态，回到前台再由 onHostForeground 重新调度。
+    cancelUploadsForBackground()
+    pauseCleanupForBackground()
+  }
+
+  /// 切后台时取消正在跑的上传：调度器与在跑任务一起取消，进度留在任务行里。
+  ///
+  /// 这里只取消、不提前把 `uploadDispatcherTask` 置空：调度器退出时会自己清句柄
+  /// 并决定要不要补跑。提前置空会让回到前台时又起第二个调度器，两个调度器都能领
+  /// 到同一条 uploading 任务，同一条录像会被传两遍。
+  private func cancelUploadsForBackground() {
+    let tasks = withUploadsLock { () -> [Task<Void, Never>] in
+      uploadDispatcherTask?.cancel()
+      let active = activeUploads.values.map(\.task)
+      activeUploads.removeAll()
+      return active
+    }
+    tasks.forEach { $0.cancel() }
+  }
+
+  /// 切后台时收掉正在跑的清理 runner：后台不做清理扫描，回前台补跑。
+  private func pauseCleanupForBackground() {
+    let runner = withCleanupLock { () -> Task<Void, Never>? in
+      guard let task = cleanupRunnerTask else { return nil }
+      cleanupDeferredByBackground = true
+      finalizeCleanupRunnerUnlocked(token: cleanupRunnerToken)
+      return task
+    }
+    runner?.cancel()
+  }
+
+  /// App 终止时必须在 Flutter 引擎销毁前停掉一切还会发通道消息的工作。
+  ///
+  /// 引擎销毁后迟到的进度快照会撞上 `sendOnChannel:` 的
+  /// “Sending a message before the FlutterEngine has been run.” 断言，
+  /// 直接被中止（崩溃点 Bis-OzOmkFmwWGxbAUqzqG）。
+  func prepareForTermination() {
+    emitLock.lock()
+    terminated = true
+    emitLock.unlock()
+    cancelUploadsForBackground()
+    pauseCleanupForBackground()
+    summaryQueue.sync { [weak self] in
+      self?.summaryProgressWorkItem?.cancel()
+      self?.summaryProgressWorkItem = nil
+    }
   }
 
   private func isHostForeground() -> Bool {
@@ -1852,9 +1967,29 @@ final class IosBackupHostApi: BackupNativeHostApi {
     return body()
   }
 
+  private func markManualUpload(_ jobId: String) {
+    withUploadsLock { manualUploadJobId = jobId }
+  }
+
+  /// 手动上传请求在自动备份关闭时也要推进队列；处理完对应任务后清除请求。
+  private func hasManualUploadRequest() -> Bool {
+    withUploadsLock { manualUploadJobId != nil }
+  }
+
+  private func clearManualUploadRequest(_ jobId: String) {
+    withUploadsLock {
+      if manualUploadJobId == jobId {
+        manualUploadJobId = nil
+      }
+    }
+  }
+
+  private func canDispatchUpload() -> Bool {
+    defaults.bool(forKey: "ios_backup_auto_enabled") || hasManualUploadRequest()
+  }
+
   private func requestUploadDispatch() {
-    guard defaults.bool(forKey: "ios_backup_auto_enabled"),
-          isHostForeground() else { return }
+    guard canDispatchUpload(), isHostForeground() else { return }
     uploadsLock.lock()
     uploadDispatchRequested = true
     guard uploadDispatcherTask == nil else {
@@ -1903,18 +2038,19 @@ final class IosBackupHostApi: BackupNativeHostApi {
       return
     }
     while !Task.isCancelled && isHostForeground() {
-      guard defaults.bool(forKey: "ios_backup_auto_enabled") else { break }
+      guard canDispatchUpload() else { break }
       withUploadsLock { uploadDispatchRequested = false }
 
       do {
         while !Task.isCancelled,
               isHostForeground(),
-              defaults.bool(forKey: "ios_backup_auto_enabled"),
+              canDispatchUpload(),
               let job = try jobStore.get().claimNextUploadJob() {
           guard let jobId = job["id"] as? String,
                 let generation = job["generation"] as? String,
                 !generation.isEmpty
           else { continue }
+          clearManualUploadRequest(jobId)
           guard isHostForeground() else {
             _ = try jobStore.get().updateJob(
               id: jobId,
@@ -2481,21 +2617,27 @@ final class IosBackupHostApi: BackupNativeHostApi {
     )
   }
 
-  private static func backupFailureKind(
+  /// 与 Android `LanBackupFailurePolicy.classifyHttp` 共用同一张判定表：同一台电脑
+  /// 返回同样的响应，两端必须判成同一类失败，否则会出现「一端会自动恢复、另一端
+  /// 永远停在等待续传」。
+  static func backupFailureKind(
     statusCode: Int,
     errorCode: String
   ) -> String {
     switch errorCode {
     case "credential_missing", "enrollment_required", "device_token_invalid":
       return "credential_invalid"
-    case "backup_protocol_upgrade_required":
+    case "backup_protocol_upgrade_required", "invalid_content_range",
+         "invalid_request", "invalid_json":
       return "incompatible_version"
-    case "offset_mismatch":
+    case "offset_mismatch", "mobile_backup_failed":
       return "temporary_service"
     case "sha256_mismatch":
       return "verification_failed"
     case "upload_not_found":
       return "upload_expired"
+    case "storage_unavailable":
+      return "storage_unavailable"
     case "invalid_session_id":
       return "unknown"
     default:
@@ -2504,9 +2646,11 @@ final class IosBackupHostApi: BackupNativeHostApi {
     switch statusCode {
     case 401, 403:
       return "credential_invalid"
-    case 426:
+    case 404, 426:
       return "incompatible_version"
-    case 409, 429:
+    case 408:
+      return "offline_or_timeout"
+    case 409, 425, 429:
       return "temporary_service"
     case 422:
       return "verification_failed"
@@ -2543,6 +2687,8 @@ final class IosBackupHostApi: BackupNativeHostApi {
     request.setValue(signature, forHTTPHeaderField: "X-EPM-Signature")
     request.setValue(deviceId, forHTTPHeaderField: "X-EPM-Device-Id")
     request.setValue("mobile", forHTTPHeaderField: "X-EPM-Device-Kind")
+    // 主机按平台分配"安卓N/苹果N"昵称，缺了这个头只能落到"从机N"。
+    request.setValue("ios", forHTTPHeaderField: "X-EPM-Device-Platform")
   }
 
   fileprivate static func secretDataValue(_ value: String) -> Data {
@@ -2610,12 +2756,46 @@ final class IosBackupHostApi: BackupNativeHostApi {
     return mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "return"
   }
 
-  private func isConfirmationFresh(_ lastAttestedAt: String?, now: Date) -> Bool {
-    guard let lastAttestedAt,
-          let attested = Self.isoFormatter.date(from: lastAttestedAt) else {
-      return false
-    }
-    return now.timeIntervalSince(attested) <= Self.retentionConfirmationGrace
+  /// 存储策略由 Dart 端下发，字段缺失时保留既有值；从未下发过才使用兜底值。
+  private func saveStoragePolicy(_ request: [String?: Any?]) {
+    let current = storagePolicy()
+    let next = BackupStoragePolicy(
+      minimumBytes: int64Number(request["storageMinimumBytes"]) ?? current.minimumBytes,
+      warningBytes: int64Number(request["storageWarningBytes"]) ?? current.warningBytes,
+      targetBytes: int64Number(request["storageTargetBytes"]) ?? current.targetBytes,
+      deleteUnbackedOnPressure: (request["storageDeleteUnbackedOnPressure"] as? Bool)
+        ?? current.deleteUnbackedOnPressure
+    )
+    guard next != current else { return }
+    defaults.set(
+      [
+        "minimumBytes": next.minimumBytes,
+        "warningBytes": next.warningBytes,
+        "targetBytes": next.targetBytes,
+        "deleteUnbackedOnPressure": next.deleteUnbackedOnPressure,
+      ],
+      forKey: keys.storagePolicy
+    )
+  }
+
+  private func storagePolicy() -> BackupStoragePolicy {
+    let values = defaults.dictionary(forKey: keys.storagePolicy)
+    let fallback = BackupStoragePolicy.fallback
+    return BackupStoragePolicy(
+      minimumBytes: int64Number(values?["minimumBytes"]) ?? fallback.minimumBytes,
+      warningBytes: int64Number(values?["warningBytes"]) ?? fallback.warningBytes,
+      targetBytes: int64Number(values?["targetBytes"]) ?? fallback.targetBytes,
+      deleteUnbackedOnPressure: (values?["deleteUnbackedOnPressure"] as? Bool)
+        ?? fallback.deleteUnbackedOnPressure
+    )
+  }
+
+  private func int64Number(_ value: Any?) -> Int64? {
+    (value as? NSNumber)?.int64Value
+  }
+
+  private func intNumber(_ value: Any?) -> Int? {
+    (value as? NSNumber)?.intValue
   }
 
   private func withMaintenanceSlot<T>(
@@ -2679,7 +2859,13 @@ final class IosBackupHostApi: BackupNativeHostApi {
   private func cleanupMaintenanceNeeded() -> Bool {
     if hasConfiguredBackupHost() { return true }
     guard case .success(let store) = jobStore else { return false }
-    return ((try? store.cleanupIntents(limit: 1, recoverableOnly: true))?.isEmpty == false)
+    if (try? store.cleanupIntents(limit: 1, recoverableOnly: true))?.isEmpty == false {
+      return true
+    }
+    return (try? store.hasDueUnbackedCleanupCandidate(
+      unbackedRetentionDays: unbackedRetentionDays(),
+      returnUnbackedRetentionDays: returnUnbackedRetentionDays()
+    )) == true
   }
 
   /// Must be called with cleanupLock held.
@@ -2883,10 +3069,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
       if configured && !recovery.hasMore { requestUploadDispatch() }
       return
     }
-    guard configured else {
-      withCleanupLock { cleanupSliceHasMore = false }
-      return
-    }
     let root = recordingsDirectory().path + "/"
     let unbackedDays = unbackedRetentionDays()
     let backedDays = backedRetentionDays()
@@ -2947,7 +3129,7 @@ final class IosBackupHostApi: BackupNativeHostApi {
       else { continue }
       if job["localDeletedAt"] as? String != nil { continue }
       let state = job["state"] as? String ?? ""
-      if state == "pending" || state == "uploading" { continue }
+      if state == "uploading" { continue }
       guard let due = dueAt(
         job, unbackedDays: slice.unbackedRetentionDays,
         backedDays: slice.backedRetentionDays
@@ -2957,8 +3139,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
       var baseJob = job
 
       if completedAt != nil {
-        let contentSha256 = job["contentSha256"] as? String
-        let totalBytes = job["totalBytes"] as? Int64 ?? -1
         let hasEvidence = IosBackupCleanupGate.hasVerifiedRetentionEvidence(
           job,
           minimumVersion: Self.verificationVersion
@@ -2975,20 +3155,8 @@ final class IosBackupHostApi: BackupNativeHostApi {
           continue
         }
 
-        let attestation: AttestationResult
-        let storedReceipt = job["verificationReceipt"] as? String
-        if !(storedReceipt?.isEmpty ?? true),
-           isConfirmationFresh(job["lastAttestedAt"] as? String, now: now) {
-          attestation = .confirmed(receiptSignature: storedReceipt ?? "")
-        } else {
-          attestation = await attestBackedJob(
-            job,
-            contentSha256: contentSha256 ?? "",
-            totalBytes: totalBytes
-          )
-        }
-
-        // 远端确认期间任务可能被重新上传，重新读取并校验代次后再落地。
+        // 上传完成回执是绑定主机、录像、会话和文件哈希的持久标记。空间或
+        // 保留期清理只复用该标记，不再每次联网向电脑重复确认。
         guard
           let current = try readJobById(id),
           (current["generation"] as? String) == (job["generation"] as? String),
@@ -2996,44 +3164,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
           current["localDeletedAt"] as? String == nil
         else { continue }
         baseJob = current
-
-        switch attestation {
-        case .confirmed(let receiptSignature):
-          baseJob["lastAttestedAt"] = Self.isoFormatter.string(from: now)
-          baseJob["verificationReceipt"] = receiptSignature
-        case .missing:
-          baseJob["waitingCleanup"] = false
-          baseJob["errorMessage"] = "远端缺失，待重新备份"
-          changed = try persistCleanupStatus(
-            id: id, generation: job["generation"] as? String ?? "",
-            proposed: baseJob
-          ) || changed
-          continue
-        case .unauthorized:
-          baseJob["waitingCleanup"] = false
-          baseJob["errorMessage"] = "需要重新扫码授权"
-          changed = try persistCleanupStatus(
-            id: id, generation: job["generation"] as? String ?? "",
-            proposed: baseJob
-          ) || changed
-          continue
-        case .notReady:
-          baseJob["waitingCleanup"] = true
-          baseJob["errorMessage"] = "电脑端尚未完成校验"
-          changed = try persistCleanupStatus(
-            id: id, generation: job["generation"] as? String ?? "",
-            proposed: baseJob
-          ) || changed
-          continue
-        case .unreachable:
-          baseJob["waitingCleanup"] = true
-          baseJob["errorMessage"] = "暂时无法向电脑确认备份，已保留本地录像"
-          changed = try persistCleanupStatus(
-            id: id, generation: job["generation"] as? String ?? "",
-            proposed: baseJob
-          ) || changed
-          continue
-        }
       }
 
       guard let generation = baseJob["generation"] as? String,
@@ -3089,142 +3219,6 @@ final class IosBackupHostApi: BackupNativeHostApi {
       // snapshot so the UI eventually observes the completed sweep.
       emitSummary()
     }
-  }
-
-  private func attestBackedJob(
-    _ job: [String: Any],
-    contentSha256: String,
-    totalBytes: Int64
-  ) async -> AttestationResult {
-    guard
-      let connection = defaults.dictionary(forKey: keys.connection),
-      let baseUrl = connection["baseUrl"] as? String,
-      let recordId = job["remoteRecordId"] as? NSNumber,
-      let sessions = job["sessions"] as? [Any],
-      IosBackupCleanupGate.hasSingleSession(job),
-      let session = sessions.first as? [String: Any],
-      let sessionId = session["id"] as? String
-    else {
-      return .unreachable
-    }
-    let accessKey: String
-    do {
-      guard let stored = try credentialStore.load() else { return .unreachable }
-      accessKey = stored
-    } catch {
-      return .unreachable
-    }
-    return await attestRemoteRecord(
-      baseUrl: baseUrl,
-      recordId: recordId.int64Value,
-      accessKey: accessKey,
-      deviceId: deviceId(),
-      sessionId: sessionId,
-      fileSha256: contentSha256,
-      fileSizeBytes: totalBytes,
-      computerId: connection["computerId"] as? String ?? ""
-    )
-  }
-
-  private func attestRemoteRecord(
-    baseUrl: String,
-    recordId: Int64,
-    accessKey: String,
-    deviceId: String,
-    sessionId: String,
-    fileSha256: String,
-    fileSizeBytes: Int64,
-    computerId: String
-  ) async -> AttestationResult {
-    let path = "/api/mobile-backup/records/\(recordId)/attestation"
-    guard let url = URL(string: baseUrl + path) else { return .unreachable }
-    var request = URLRequest(url: url)
-    request.httpMethod = "GET"
-    applySignature(
-      to: &request,
-      method: "GET",
-      path: path,
-      body: Data(),
-      accessKey: accessKey,
-      deviceId: deviceId
-    )
-    do {
-      let (data, response) = try await URLSession.shared.data(for: request)
-      guard let http = response as? HTTPURLResponse else { return .unreachable }
-      switch http.statusCode {
-      case 200:
-        let json =
-          (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        guard json["status"] as? String == "verified" else { return .notReady }
-        let verified = verifyAttestationReceipt(
-          json,
-          accessKey: accessKey,
-          deviceId: deviceId,
-          computerId: computerId,
-          sessionId: sessionId,
-          fileSha256: fileSha256,
-          fileSizeBytes: fileSizeBytes,
-          recordId: recordId
-        )
-        guard verified,
-              let signature = json["receiptSignature"] as? String,
-              !signature.isEmpty
-        else { return .notReady }
-        return .confirmed(receiptSignature: signature)
-      case 404:
-        return .missing
-      case 403:
-        return .unauthorized
-      case 409:
-        return .notReady
-      default:
-        return .unreachable
-      }
-    } catch {
-      return .unreachable
-    }
-  }
-
-  private func verifyAttestationReceipt(
-    _ response: [String: Any],
-    accessKey: String,
-    deviceId: String,
-    computerId: String,
-    sessionId: String,
-    fileSha256: String,
-    fileSizeBytes: Int64,
-    recordId: Int64
-  ) -> Bool {
-    IosBackupReceiptVerifier.verify(
-      response,
-      accessKey: accessKey,
-      hostNodeId: computerId,
-      sourceDeviceId: deviceId,
-      sourceSessionId: sessionId,
-      fileSha256: fileSha256,
-      fileSizeBytes: fileSizeBytes,
-      recordId: recordId
-    )
-  }
-
-  private func hmacHex(key: Data, message: String) -> String {
-    let symmetricKey = SymmetricKey(data: key)
-    let code = HMAC<SHA256>.authenticationCode(
-      for: Data(message.utf8),
-      using: symmetricKey
-    )
-    return code.map { String(format: "%02x", $0) }.joined()
-  }
-
-  private func constantTimeEquals(_ left: String, _ right: String) -> Bool {
-    let a = Array(left.lowercased().utf8)
-    let b = Array(right.lowercased().utf8)
-    guard a.count == b.count else { return false }
-    var result: UInt8 = 0
-    for index in 0..<a.count {
-      result |= a[index] ^ b[index]
-    }
-    return result == 0
   }
 
 }

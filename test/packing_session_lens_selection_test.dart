@@ -35,6 +35,10 @@ class _FakeLensCameraPlatform implements CameraPlatform {
   final Completer<void> previewDeactivationStarted = Completer<void>();
   final Set<String> uhdCameraIds = <String>{};
   bool reportPortraitUhdSize = false;
+  bool flashAvailable = false;
+  bool torchEnabled = false;
+  bool torchEnableRejected = false;
+  final List<bool> torchRequests = <bool>[];
   String activeCameraId = 'wide';
   String requestedRecordingSpec = 'hd1080p30';
 
@@ -54,18 +58,19 @@ class _FakeLensCameraPlatform implements CameraPlatform {
     String videoCodec = 'hevc',
     String recordingSpec = 'hd1080p30',
     String capabilityMode = 'unverified',
+    bool watermarkEnabled = true,
   }) async {
     initializeCalls++;
     requestedRecordingSpec = recordingSpec;
     recordingLifecycleEvents.add('initialize');
-    return const ContinuousCameraInitialization(
+    return ContinuousCameraInitialization(
       textureId: 1,
       previewWidth: 1920,
       previewHeight: 1080,
       sensorOrientation: 90,
       fps: 30,
       videoMime: 'video/hevc',
-      flashAvailable: false,
+      flashAvailable: flashAvailable,
       lensDirection: 'back',
       canSwitchCamera: false,
       cameraId: 'wide',
@@ -169,7 +174,12 @@ class _FakeLensCameraPlatform implements CameraPlatform {
   }
 
   @override
-  Future<bool> setTorchEnabled(bool enabled) async => false;
+  Future<bool> setTorchEnabled(bool enabled) async {
+    torchRequests.add(enabled);
+    torchEnabled = enabled && !torchEnableRejected;
+    return torchEnabled;
+  }
+
   @override
   Future<ContinuousCameraInitialization> switchCamera() async {
     switchCameraCalls++;
@@ -334,19 +344,63 @@ void main() {
     }
   });
 
-  test('初始化后镜头列表隐藏超广角，只保留 1x 与长焦', () async {
+  test('初始化后镜头列表保留超广角档位', () async {
     await controller.initialize();
     expect(controller.phase, PackingSessionPhase.ready);
     expect(
       controller.backCameraLenses.map((NativeCameraLens lens) => lens.cameraId),
-      <String>['wide', 'tele'],
+      <String>['ultra', 'wide', 'tele'],
     );
-    expect(
-      controller.backCameraLenses.any(
-        (NativeCameraLens lens) => lens.zoomRatio < 1.0,
-      ),
-      isFalse,
-    );
+  });
+
+  test('可以切到超广角档位并保持选中', () async {
+    await controller.initialize();
+
+    await controller.switchToCamera('ultra');
+
+    expect(camera.switchToCameraCalls, 1);
+    expect(controller.activeCameraId, 'ultra');
+    expect(controller.backCameraLenses.length, 3);
+    expect(controller.cameraNotice, '超广角受硬件限制，扫码识别质量与速度不如主摄');
+    expect(controller.cameraNoticeWarning, isTrue);
+  });
+
+  test('切到主摄不提示超广角硬件限制', () async {
+    await controller.initialize();
+
+    await controller.switchToCamera('wide');
+
+    expect(controller.cameraNotice, isNot('超广角受硬件限制，扫码识别质量与速度不如主摄'));
+    expect(controller.cameraNoticeWarning, isFalse);
+  });
+
+  test('手电筒可以连续开关且不触发语音', () async {
+    camera.flashAvailable = true;
+    await controller.initialize();
+
+    await controller.toggleTorch();
+    expect(controller.torchEnabled, isTrue);
+    await controller.toggleTorch();
+    expect(controller.torchEnabled, isFalse);
+    await controller.toggleTorch();
+    expect(controller.torchEnabled, isTrue);
+    expect(camera.torchRequests, <bool>[true, false, true]);
+  });
+
+  test('原生拒绝点亮手电筒时保持关闭并提示', () async {
+    camera.flashAvailable = true;
+    camera.torchEnableRejected = true;
+    await controller.initialize();
+
+    await controller.toggleTorch();
+    expect(controller.torchEnabled, isFalse);
+    expect(controller.cameraNotice, '闪光灯暂时不可用');
+
+    // 下一次按下仍然是“开启”请求，不会被卡在错误状态里。
+    camera.torchEnableRejected = false;
+    await controller.toggleTorch();
+    expect(controller.torchEnabled, isTrue);
+    expect(camera.torchRequests, <bool>[true, true]);
   });
 
   test('订单接收初始化较慢时摄像头先进入可用状态', () async {
@@ -601,8 +655,11 @@ void main() {
       'initialize',
       'work:true',
       'work:false',
+      // 结束工作回到待机后重新开启面单识别；新建摄像头实例后再开启一次。
+      'work:true',
       'dispose',
       'initialize',
+      'work:true',
     ]);
   });
 
@@ -619,7 +676,10 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
 
     expect(startCompleted, isFalse);
-    expect(camera.scanStateEvents, <String>['preview:false:start']);
+    expect(camera.scanStateEvents, <String>[
+      'work:true',
+      'preview:false:start',
+    ]);
 
     camera.previewDeactivationBlocker!.complete();
     await deactivation;
@@ -627,11 +687,34 @@ void main() {
 
     expect(controller.isWorking, isTrue);
     expect(camera.scanStateEvents, <String>[
+      // 待机也会开启面单识别：扫到面单直接开始工作。
+      'work:true',
       'preview:false:start',
       'preview:false:end',
       'preview:true:start',
       'preview:true:end',
-      'work:true',
+    ]);
+  });
+
+  test('快速来回切页只应用最新预览状态并丢弃中间排队', () async {
+    await controller.initialize();
+    camera.scanStateEvents.clear();
+    camera.previewDeactivationBlocker = Completer<void>();
+
+    final Future<void> first = controller.setPreviewActive(false);
+    final Future<void> second = controller.setPreviewActive(true);
+    final Future<void> third = controller.setPreviewActive(false);
+    final Future<void> fourth = controller.setPreviewActive(true);
+
+    await camera.previewDeactivationStarted.future;
+    camera.previewDeactivationBlocker!.complete();
+    await Future.wait(<Future<void>>[first, second, third, fourth]);
+
+    expect(camera.scanStateEvents, <String>[
+      'preview:false:start',
+      'preview:false:end',
+      'preview:true:start',
+      'preview:true:end',
     ]);
   });
 }
